@@ -1,6 +1,6 @@
 {
   "name": "open-remote-mcp",
-  "version": "1.0.0-preview.2",
+  "version": "1.0.0-preview.3",
   "private": true,
   "description": "Self-hosted remote MCP bridge: AI assistant -> MCP endpoint -> HTTPS relay -> Windows device agent -> allow-listed file executor",
   "license": "MIT",

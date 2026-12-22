@@ -12,7 +12,7 @@ import {
 import { limitsFromEnv, utcDay, utcMinute, adaptivePollMs, budgetRatio, pressureFromRatio, FREE_PLATFORM } from './budget_rules.mjs'
 import { S4_TOOL_OPS, S4_LIMITS, validateS4TaskPayload, validateS4Result } from './s4_task_schema.mjs'
 
-const VERSION = '1.5.0'
+const VERSION = '1.5.1'
 const MAX_BODY_BYTES = 8192
 const MAX_TASK_TTL_SECONDS = 900
 const DEFAULT_TASK_TTL_SECONDS = 90
@@ -26,7 +26,6 @@ const POLL_BATCH_MAX = 8
 // V1.4：单轮同步等待与设备长轮询的上限（每次请求只计一次预算；等待循环不重复消耗额度）。
 const MAX_AGENT_WAIT_MS = 15000
 const MAX_DEVICE_WAIT_MS = 25000
-const WAIT_STEP_MS = 120
 const CLOCK_TOLERANCE_MS = 120000
 const CLOCK_ROLLBACK_MS = 300000
 const HEX88_RE = /^[a-f0-9]{88}$/
@@ -109,24 +108,94 @@ function windowGate(env, path, now) {
   return { ok: true, deadline, closed: false }
 }
 
+function classifyRelayLayer(status, code) {
+  if (/BUDGET|RATE_LIMIT/.test(code)) return 'relay.budget'
+  if (/UNAUTHORIZED|REPLAY|BAD_RECEIPT|ROLE_MISMATCH/.test(code)) return 'relay.auth'
+  if (/^DEVICE_|DEVICE_NOT/.test(code)) return 'relay.device'
+  if (/^TASK_|CANCEL_|RECEIPT_|LEASE_|RESULT_|ILLEGAL_TRANSITION/.test(code)) return 'relay.task'
+  if (status >= 500) return 'relay.internal'
+  return 'relay.request'
+}
+
+function classifyDoException(err) {
+  const msg = String(err?.message || err || '')
+  if (/Exceeded allowed rows read/i.test(msg)) {
+    return {
+      status: 503, error: 'RELAY_DO_ROWS_READ_LIMIT', error_code: 'DO_ROWS_READ_LIMIT',
+      layer: 'relay.durable_object', retryable: true, retry_after_ms: 60000,
+      message: 'Relay Durable Object free-tier rows-read quota is exhausted; retry after the UTC daily reset'
+    }
+  }
+  if (/Durable Object|storage|SQLITE|internal error/i.test(msg)) {
+    return {
+      status: 503, error: 'RELAY_DO_UNAVAILABLE', error_code: 'DO_PLATFORM_ERROR',
+      layer: 'relay.durable_object', retryable: true, retry_after_ms: 5000,
+      message: 'Relay Durable Object is temporarily unavailable'
+    }
+  }
+  return {
+    status: 500, error: 'RELAY_INTERNAL_ERROR', error_code: 'RELAY_INTERNAL_ERROR',
+    layer: 'relay.durable_object', retryable: true, retry_after_ms: 5000,
+    message: 'Relay internal error'
+  }
+}
+
+function structuredErrorJson(status, code, layer, requestId, headers = {}, extra = {}) {
+  const { compact_diagnostic: compactDiagnostic, ...restExtra } = extra
+  const retryable = restExtra.retryable !== undefined ? restExtra.retryable : (status === 429 || status === 408 || status >= 500)
+  const retryAfterMs = restExtra.retry_after_ms !== undefined ? restExtra.retry_after_ms
+    : retryable ? (status === 429 ? 60000 : 5000) : 0
+  const errorText = compactDiagnostic === true
+    ? `${code} layer=${layer} error_code=${code} http_status=${status} request_id=${requestId} retryable=${retryable} retry_after_ms=${retryAfterMs}`
+    : (restExtra.error || code)
+  const body = {
+    ok: false,
+    ...restExtra,
+    error: errorText,
+    error_code: code,
+    layer,
+    http_status: status,
+    request_id: requestId,
+    retryable,
+    retry_after_ms: retryAfterMs
+  }
+  const outHeaders = { ...headers, 'x-request-id': requestId }
+  if (retryable && retryAfterMs > 0) outHeaders['retry-after'] = String(Math.max(1, Math.ceil(retryAfterMs / 1000)))
+  return json(status, body, outHeaders)
+}
+
 export default {
   async fetch(request, env) {
+    const requestId = crypto.randomUUID()
     const url = new URL(request.url)
     if (request.method === 'GET' && url.pathname === '/health') {
       const now = resolveRequestNow(request, env)
       const deadline = parseWindowDeadline(env)
-      return json(200, { ok: true, service: 's3-mcp-relay', version: VERSION, time: now, relay_enabled: env.RELAY_ENABLED === 'yes', window_configured: deadline !== null, window_closed: deadline !== null && now >= deadline })
+      return json(200, { ok: true, service: 's3-mcp-relay', version: VERSION, time: now, relay_enabled: env.RELAY_ENABLED === 'yes', window_configured: deadline !== null, window_closed: deadline !== null && now >= deadline }, { 'x-request-id': requestId })
     }
     // 部署防误触开关：未审批前 Worker 不转发到 Durable Object。
     if (env.RELAY_ENABLED !== 'yes') {
-      return json(503, { ok: false, error: 'RELAY_DISABLED', message: 'S3 relay is disabled until approved deployment' })
+      return structuredErrorJson(503, 'RELAY_DISABLED', 'relay.worker', requestId, {}, { message: 'S3 relay is disabled until approved deployment', retryable: false, retry_after_ms: 0 })
     }
     // S3.1 固定绝对截止在 Worker 入口拦截，避免截止后的请求写入 DO/预算行。
     const now = resolveRequestNow(request, env)
     const gate = windowGate(env, url.pathname, now)
-    if (!gate.ok) return json(gate.status, gate.body)
+    if (!gate.ok) {
+      return structuredErrorJson(gate.status, gate.body.error || 'WINDOW_REJECTED', 'relay.worker', requestId, {}, { ...gate.body, retryable: false, retry_after_ms: 0 })
+    }
     const id = env.COORDINATOR.idFromName('s3-global-v1')
-    return env.COORDINATOR.get(id).fetch(request)
+    const doRequest = new Request(request, { headers: (() => { const h = new Headers(request.headers); h.set('x-s3-request-id', requestId); return h })() })
+    // V1.5.1：DO 构造/平台异常在 Worker 边界转成脱敏结构化 JSON，避免客户端只看到无信息的 HTTP 500 HTML。
+    try {
+      const upstream = await env.COORDINATOR.get(id).fetch(doRequest)
+      const headers = new Headers(upstream.headers)
+      headers.set('x-request-id', requestId)
+      return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers })
+    } catch (err) {
+      const info = classifyDoException(err)
+      console.error('relay_do_exception', JSON.stringify({ request_id: requestId, path: url.pathname, error_code: info.error_code, message: String(err?.message || '').slice(0, 300) }))
+      return structuredErrorJson(info.status, info.error_code, info.layer, requestId, {}, { ...info, compact_diagnostic: true })
+    }
   }
 }
 
@@ -138,6 +207,11 @@ export class Coordinator extends DurableObject {
     this.sql = ctx.storage.sql
     // V1.4：当前持有长轮询 /device/poll 的等待者；仅进程内状态，不写存储、不额外消耗预算。
     this._waitingPollers = new Map()
+    // V1.5.1：事件驱动等待队列（仅内存）。任务提交/终态时唤醒等待者，替代 120ms 高频 SQL 轮询。
+    this._pollWaiters = new Map()
+    this._taskWaiters = new Map()
+    // V1.5.1：设备最近发起/结束长轮询的内存时间戳，用于并发提交瞬间仍保持单轮同步等待。
+    this._lastDevicePollAt = new Map()
     // V1.4：设备最近一次 /device/poll 自报的并发槽位数（旧设备未上报按 1 处理），仅进程内状态。
     this._deviceConcurrency = new Map()
     this.initSchema()
@@ -199,6 +273,8 @@ export class Coordinator extends DurableObject {
       );
       CREATE INDEX IF NOT EXISTS idx_tasks_device_status ON tasks(device_id, status, created_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_agent_created ON tasks(agent_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_tasks_status_expires ON tasks(status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_tasks_status_lease ON tasks(status, lease_expires_at);
       CREATE TABLE IF NOT EXISTS audit (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
@@ -212,6 +288,40 @@ export class Coordinator extends DurableObject {
 
   resolveNow(request) {
     return resolveRequestNow(request, this.env)
+  }
+
+  // V1.5.1：内存事件等待。无任务/无终态时不执行 SQL 轮询，避免长轮询把 DO rows read 放大到日免费额度。
+  _waitSignal(map, key, ms) {
+    return new Promise(resolve => {
+      let set = map.get(key)
+      if (!set) { set = new Set(); map.set(key, set) }
+      let done = false
+      const wake = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        const current = map.get(key)
+        if (current) {
+          current.delete(wake)
+          if (current.size === 0) map.delete(key)
+        }
+        resolve()
+      }
+      const timer = setTimeout(wake, Math.max(1, ms))
+      set.add(wake)
+    })
+  }
+
+  _notifySignal(map, key) {
+    const set = map.get(key)
+    if (!set || set.size === 0) return 0
+    let n = 0
+    for (const wake of [...set]) { wake(); n += 1 }
+    return n
+  }
+
+  _notifyTaskWaiters(taskId) {
+    return this._notifySignal(this._taskWaiters, taskId)
   }
 
   getMeta(key) {
@@ -495,7 +605,47 @@ export class Coordinator extends DurableObject {
   }
 
   // ---------- 路由 ----------
+  // V1.5.1：统一为 DO 业务错误补充脱敏结构字段（layer/error_code/http_status/request_id/retryable/retry_after_ms）。
   async fetch(request) {
+    const requestId = request.headers.get('x-s3-request-id') || crypto.randomUUID()
+    try {
+      const resp = await this._handleRequest(request)
+      const headers = new Headers(resp.headers)
+      headers.set('x-request-id', requestId)
+      if (resp.status >= 400) {
+        const text = await resp.text()
+        let data = null
+        try { data = JSON.parse(text) } catch { data = null }
+        if (isPlainObject(data) && data.ok === false) {
+          const code = String(data.error_code || data.error || 'REQUEST_REJECTED')
+          const layer = data.layer || classifyRelayLayer(resp.status, code)
+          const retryable = data.retryable !== undefined ? data.retryable === true : (resp.status === 429 || resp.status === 408 || resp.status >= 500)
+          const retryHeader = Number(headers.get('retry-after'))
+          const retryAfterMs = Number.isFinite(data.retry_after_ms) ? data.retry_after_ms
+            : retryable ? (resp.status === 429 ? (Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader * 1000 : 60000) : 5000) : 0
+          const body = {
+            ...data,
+            error_code: code,
+            layer,
+            http_status: resp.status,
+            request_id: requestId,
+            retryable,
+            retry_after_ms: retryAfterMs
+          }
+          if (retryable && retryAfterMs > 0) headers.set('retry-after', String(Math.max(1, Math.ceil(retryAfterMs / 1000))))
+          return json(resp.status, body, Object.fromEntries(headers))
+        }
+        return new Response(text, { status: resp.status, statusText: resp.statusText, headers })
+      }
+      return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers })
+    } catch (err) {
+      console.error('relay_do_handler_exception', JSON.stringify({ request_id: requestId, error_code: err?.code || 'RELAY_INTERNAL_ERROR', message: String(err?.message || '').slice(0, 300) }))
+      const headers = { 'x-request-id': requestId, 'retry-after': '5' }
+      return structuredErrorJson(500, 'RELAY_INTERNAL_ERROR', 'relay.durable_object', requestId, headers, { message: 'Relay internal error', retryable: true, retry_after_ms: 5000, compact_diagnostic: true })
+    }
+  }
+
+  async _handleRequest(request) {
     if (request.method !== 'POST') return json(405, { ok: false, error: 'METHOD_NOT_ALLOWED' }, { allow: 'POST' })
     const url = new URL(request.url)
     const path = url.pathname
@@ -678,13 +828,17 @@ export class Coordinator extends DurableObject {
     for (const r of queued) {
       this.sql.exec("UPDATE tasks SET status='cancelled', completed_at=? WHERE task_id=? AND status='queued'", now, r.task_id)
       this.audit(now, `admin:${adminId}`, 'task.cancelled_on_device_revoke', r.task_id, { device_id })
+      this._notifyTaskWaiters(r.task_id)
     }
     const active = this.sql.exec("SELECT task_id FROM tasks WHERE device_id=? AND status IN ('claimed','running')", device_id).toArray()
     for (const r of active) {
       this.sql.exec("UPDATE tasks SET status='unknown', completed_at=? WHERE task_id=? AND status IN ('claimed','running')", now, r.task_id)
       this.audit(now, `admin:${adminId}`, 'task.unknown_on_device_revoke', r.task_id, { device_id })
+      this._notifyTaskWaiters(r.task_id)
     }
     this.audit(now, `admin:${adminId}`, 'device.revoke', null, { device_id, reason: why })
+    this._notifySignal(this._pollWaiters, device_id)
+    this._lastDevicePollAt.delete(device_id)
     return { status: 200, body: { ok: true, device_id, status: 'revoked', cancelled_queued: queued.length, marked_unknown: active.length } }
   }
 
@@ -776,6 +930,7 @@ export class Coordinator extends DurableObject {
     for (const r of q) {
       this.sql.exec("UPDATE tasks SET status='expired', completed_at=? WHERE task_id=? AND status='queued'", now, r.task_id)
       this.audit(now, 'system', 'task.expired', r.task_id, {})
+      this._notifyTaskWaiters(r.task_id)
     }
     const l = this.sql.exec("SELECT task_id, status FROM tasks WHERE status IN ('claimed','running') AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?", now).toArray()
     for (const r of l) {
@@ -783,6 +938,7 @@ export class Coordinator extends DurableObject {
       if (target && canTransition(r.status, target)) {
         this.sql.exec('UPDATE tasks SET status=?, completed_at=? WHERE task_id=? AND status=?', target, now, r.task_id, r.status)
         this.audit(now, 'system', 'task.lease_expired_unknown', r.task_id, { from: r.status })
+        this._notifyTaskWaiters(r.task_id)
       }
     }
     return q.length + l.length
@@ -841,10 +997,13 @@ export class Coordinator extends DurableObject {
       id, agentId, client_request_id ?? null, device_id, tool, payloadStr, now, expiresAt
     )
     this.audit(now, `agent:${agentId}`, 'task.submit', id, { device_id, tool, client_request_id: client_request_id ?? null, ttl_seconds: ttl })
+    this._notifySignal(this._pollWaiters, device_id)
     const row = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', id).toArray()[0]
     const devOnline = dev.online === 1 && dev.last_poll_at !== null && now - dev.last_poll_at <= (Number(this.env.ONLINE_WINDOW_MS) > 0 ? Number(this.env.ONLINE_WINDOW_MS) : ONLINE_WINDOW_MS_DEFAULT)
     // V1.4：告诉 Sites 设备端当前是否有活跃长轮询等待者；有则可安全做单轮同步等待。
-    const deviceWaiting = (this._waitingPollers.get(device_id) || 0) > 0
+    // V1.5.1：唤醒瞬间等待计数短暂归零时，以最近 30 秒设备长轮询活动作为兼容判定，避免并发提交退化为异步。
+    const lastPollSeen = this._lastDevicePollAt.get(device_id) || 0
+    const deviceWaiting = (this._waitingPollers.get(device_id) || 0) > 0 || (devOnline && Date.now() - lastPollSeen <= 30000)
     return { status: 200, body: { ok: true, task: this.taskView(row, now), device_online: devOnline, device_waiting: deviceWaiting, poll_after_ms: admission.pollAfter } }
   }
 
@@ -872,16 +1031,12 @@ export class Coordinator extends DurableObject {
     const started = Date.now()
     let t = now
     if (waitMs > 0 && !isTerminal(row.status)) {
-      while (true) {
-        const elapsed = Date.now() - started
-        if (elapsed >= waitMs) break
-        await new Promise(r => setTimeout(r, Math.min(WAIT_STEP_MS, waitMs - elapsed)))
-        const e2 = Date.now() - started
-        t = now + e2
-        this.expireDue(t)
-        row = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', task_id).toArray()[0]
-        if (!row || isTerminal(row.status)) break
-      }
+      const remaining = waitMs - (Date.now() - started)
+      if (remaining > 0) await this._waitSignal(this._taskWaiters, task_id, remaining)
+      const e2 = Date.now() - started
+      t = now + e2
+      this.expireDue(t)
+      row = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', task_id).toArray()[0]
     }
     const waited = Math.max(0, Date.now() - started)
     const terminal = !!row && isTerminal(row.status)
@@ -920,6 +1075,7 @@ export class Coordinator extends DurableObject {
     if (!canTransition(row.status, 'cancelled')) return { status: 409, body: { ok: false, error: 'ILLEGAL_TRANSITION' } }
     this.sql.exec("UPDATE tasks SET status='cancelled', completed_at=? WHERE task_id=? AND status=?", now, row.task_id, row.status)
     this.audit(now, `agent:${agentId}`, 'task.cancel', row.task_id, { from: row.status })
+    this._notifyTaskWaiters(row.task_id)
     const updated = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', row.task_id).toArray()[0]
     return { status: 200, body: { ok: true, task: this.taskView(updated, now) } }
   }
@@ -1038,6 +1194,7 @@ export class Coordinator extends DurableObject {
     const reqConc = Number.isSafeInteger(body.concurrency) && body.concurrency >= 1 ? Math.min(MAX_DEVICE_CONCURRENCY_CAP, body.concurrency) : 1
     this._deviceConcurrency.set(deviceId, reqConc)
     const maxConc = Math.min(envMax, reqConc)
+    if (waitMs > 0) this._lastDevicePollAt.set(deviceId, Date.now())
     const started = Date.now()
     let t = now
     let res = this._claimDeviceTasks(deviceId, t, maxConc)
@@ -1050,7 +1207,8 @@ export class Coordinator extends DurableObject {
           const dev = this.sql.exec('SELECT status FROM devices WHERE device_id=?', deviceId).toArray()[0]
           if (!dev || dev.status !== 'active') break
           if (this.getMeta('emergency_stop') === '1') break
-          await new Promise(r => setTimeout(r, Math.min(WAIT_STEP_MS, waitMs - elapsed)))
+          // V1.5.1：空闲期间只挂起内存等待，不发 SQL 轮询；新任务提交或超时后只查询一次。
+          await this._waitSignal(this._pollWaiters, deviceId, waitMs - elapsed)
           t = now + (Date.now() - started)
           this.expireDue(t)
           res = this._claimDeviceTasks(deviceId, t, maxConc)
@@ -1064,6 +1222,7 @@ export class Coordinator extends DurableObject {
       if (res.tasks.length === 0) t = now + (Date.now() - started)
     }
     if (res.tasks.length > 0) t = now + (Date.now() - started)
+    if (waitMs > 0) this._lastDevicePollAt.set(deviceId, Date.now())
     // 长轮询返回时刷新最后通信时间，避免在线窗口因挂起而老化。
     this.sql.exec('UPDATE devices SET last_poll_at=?, online=1, offline_at=NULL, updated_at=? WHERE device_id=?', t, t, deviceId)
     return {
@@ -1164,6 +1323,7 @@ export class Coordinator extends DurableObject {
       receipt_message, receipt_signature, task_id, t.status, lease_id
     )
     this.audit(now, `device:${deviceId}`, t.status === 'unknown' ? 'task.reconciled_from_unknown' : 'task.completed', task_id, { state: status })
+    this._notifyTaskWaiters(task_id)
     return { status: 200, body: { ok: true, task_id, state: status, duplicate: false, reconciled: t.status === 'unknown' } }
   }
 
@@ -1183,6 +1343,8 @@ export class Coordinator extends DurableObject {
     const reason = typeof body.reason === 'string' && /^[A-Z0-9_]{1,40}$/.test(body.reason) ? body.reason : 'SHUTDOWN'
     this.sql.exec('UPDATE devices SET online=0, offline_at=?, updated_at=? WHERE device_id=?', now, now, deviceId)
     this.audit(now, `device:${deviceId}`, 'device.offline', null, { reason })
+    this._notifySignal(this._pollWaiters, deviceId)
+    this._lastDevicePollAt.delete(deviceId)
     return { status: 200, body: { ok: true, device_id: deviceId, online: false, explicit_offline: true } }
   }
 }

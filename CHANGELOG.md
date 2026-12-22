@@ -5,6 +5,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 [Semantic Versioning](https://semver.org/). Pre-release identifiers (`-preview.N`, `-rc.N`) mark builds that have
 not yet passed the public-network acceptance on the user's own accounts (see `AI_DEPLOYMENT.md` §8).
 
+## [1.0.0-preview.3] — 2026-12-22 — Preview
+
+Third public preview: relay free-tier reliability fix (generic architecture defect found in production).
+
+### Fixed
+
+- Durable Object long-poll no longer polls SQL every 120 ms while idle: device long-poll and agent task-wait now wait on in-memory event signals and wake on task submit/receipt/cancel/expiry/offline.
+- `expireDue` uses `(status, expires_at)` and `(status, lease_expires_at)` indexes instead of scanning the tasks table; this previously exhausted the Workers Free Durable Objects rows-read allowance (5M/day), returning HTTP 500 for every relay business route while `/health` stayed 200.
+- Relay/MCP errors now return sanitized structured diagnostics (`error_code`, `layer`, `http_status`, `request_id`, `retryable`, `retry_after_ms`) while keeping detailed stacks in authorized logs only; the MCP server parses and forwards them in the tool error text.
+
+### Changed
+
+- `agentTaskSubmit` device-waiting detection uses live poller count or recent long-poll activity, preserving single-turn completion when event wake-ups happen under concurrent submissions.
+- Public test suite: 14 suites / 249 checks passing locally against the updated relay and rebuilt MCP bundle.
+
 ## [1.0.0-preview.2] — 2026-12-22 — Preview
 
 Second public preview: syncs the production-validated single-turn and large-file improvements.

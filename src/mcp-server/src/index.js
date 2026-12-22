@@ -120,14 +120,28 @@ async function signed(env, route, bodyObj, timeoutMs = TIMEOUT_MS) {
       headers: { 'content-type': 'application/json', 'x-s3-role': 'agent', 'x-s3-key-id': c.agentId, 'x-s3-key-version': String(c.keyVersion), 'x-s3-timestamp': String(ts), 'x-s3-nonce': nonce, 'x-s3-signature': sig },
       body, redirect: 'manual', signal: ctl.signal
     })
-    if (resp.redirected === true || (resp.status >= 300 && resp.status < 400)) return { ok: false, error: 'S4 请求失败：REDIRECT_REJECTED' }
-    if (typeof resp.url === 'string' && resp.url.length > 0 && resp.url !== c.relay + route) return { ok: false, error: 'S4 请求失败：FINAL_ENDPOINT_MISMATCH' }
+    if (resp.redirected === true || (resp.status >= 300 && resp.status < 400)) return { ok: false, error: 'S4 请求失败：REDIRECT_REJECTED', error_code: 'REDIRECT_REJECTED', layer: 'relay.transport', http_status: resp.status, request_id: resp.headers.get('x-request-id') || null, retryable: false, retry_after_ms: 0 }
+    if (typeof resp.url === 'string' && resp.url.length > 0 && resp.url !== c.relay + route) return { ok: false, error: 'S4 请求失败：FINAL_ENDPOINT_MISMATCH', error_code: 'FINAL_ENDPOINT_MISMATCH', layer: 'relay.transport', http_status: resp.status, request_id: resp.headers.get('x-request-id') || null, retryable: false, retry_after_ms: 0 }
     read = await readLimited(resp, MAX_RESP_BYTES)
-  } catch { return { ok: false, error: `S4 请求失败：${ctl.signal.aborted ? 'timeout' : 'network'}` } } finally { clearTimeout(timer) }
-  if (read.tooLarge) return { ok: false, error: 'S4 请求失败：响应超过上限' }
+  } catch {
+    const code = ctl.signal.aborted ? 'RELAY_TIMEOUT' : 'RELAY_NETWORK'
+    const retryAfterMs = ctl.signal.aborted ? 15000 : 5000
+    return { ok: false, error: `S4 请求失败：${code} error_code=${code} layer=relay.transport http_status=0 request_id=none retryable=true retry_after_ms=${retryAfterMs}`, error_code: code, layer: 'relay.transport', http_status: 0, request_id: null, retryable: true, retry_after_ms: retryAfterMs }
+  } finally { clearTimeout(timer) }
+  if (read.tooLarge) return { ok: false, error: 'S4 请求失败：响应超过上限', error_code: 'RELAY_RESPONSE_TOO_LARGE', layer: 'relay.transport', http_status: resp.status, request_id: resp.headers.get('x-request-id') || null, retryable: false, retry_after_ms: 0 }
   let data = null; try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(read.bytes)) } catch {}
-  if (resp.status !== 200) return { ok: false, error: `S4 请求失败：HTTP ${resp.status}${data?.error ? ' ' + data.error : ''}`, status: resp.status }
-  if (!isObj(data) || data.ok !== true) return { ok: false, error: 'S4 请求失败：响应内容不符' }
+  if (resp.status !== 200) {
+    const code = String(data?.error_code || data?.error || `HTTP_${resp.status}`)
+    const layer = String(data?.layer || 'relay')
+    const requestId = resp.headers.get('x-request-id') || (typeof data?.request_id === 'string' ? data.request_id : 'none')
+    const retryHeader = Number(resp.headers.get('retry-after'))
+    const retryable = data?.retryable !== undefined ? data.retryable === true : (resp.status === 429 || resp.status === 408 || resp.status >= 500)
+    const retryAfterMs = Number.isFinite(data?.retry_after_ms) ? data.retry_after_ms
+      : retryable ? (Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader * 1000 : (resp.status === 429 ? 60000 : 5000)) : 0
+    const summary = `S4 请求失败：HTTP ${resp.status} error_code=${code} layer=${layer} http_status=${resp.status} request_id=${requestId} retryable=${retryable} retry_after_ms=${retryAfterMs}`
+    return { ok: false, error: summary, error_code: code, layer, http_status: resp.status, request_id: requestId === 'none' ? null : requestId, retryable, retry_after_ms: retryAfterMs, status: resp.status }
+  }
+  if (!isObj(data) || data.ok !== true) return { ok: false, error: 'S4 请求失败：响应内容不符', error_code: 'RELAY_BAD_RESPONSE', layer: 'relay.transport', http_status: resp.status, request_id: resp.headers.get('x-request-id') || null, retryable: false, retry_after_ms: 0 }
   return { ok: true, data, cfg: c }
 }
 
