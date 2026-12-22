@@ -1,0 +1,9 @@
+{
+  "name": "open-remote-mcp-mcp-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "validate": "node validate-artifact.mjs"
+  }
+}

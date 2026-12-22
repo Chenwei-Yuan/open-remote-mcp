@@ -1,0 +1,17 @@
+# Normalize line endings in the repository; keep Windows scripts usable by Windows PowerShell 5.1.
+* text=auto eol=lf
+*.js  text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.json text eol=lf
+*.md  text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+
+# Binary (none expected in the public tree)
+*.png binary
+*.jpg binary
+*.zip binary

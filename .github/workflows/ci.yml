@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-acceptance:
+    # The device side and the file executor are Windows-only (drive paths, NTFS ADS, reparse points,
+    # hard links, 8.3 names); the offline suites exercise those semantics, so CI runs on Windows only.
+    name: offline acceptance (windows-latest, node 22)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (lockfile)
+        run: npm ci
+
+      - name: Public tree scan (no secrets or personal identifiers)
+        run: node scripts/verify/scan-public-tree.mjs
+
+      - name: Offline acceptance (bundle reproducibility + artifact validation + unit/integration tests)
+        run: node scripts/verify/verify-local.mjs
+
+      - name: Failure details (per-suite logs)
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ChildItem tests/.reports -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
+          Get-ChildItem tests/.reports -Filter 'fail-*.log' -ErrorAction SilentlyContinue | ForEach-Object {
+            "===== $($_.Name) ====="
+            Get-Content $_.FullName -Tail 40
+          }
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-windows-latest-node22
+          path: |
+            tests/.reports/manifest.json
+            tests/.reports/fail-*.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7

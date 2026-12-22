@@ -1,0 +1,43 @@
+# EXAMPLE ONLY — copy to src/relay/wrangler.toml (or a private work folder) and replace the placeholders.
+# Do not commit a filled-in copy: it contains your admin public key and your chosen parameters.
+# See docs/deployment/cloudflare-relay.md and AI_DEPLOYMENT.md for the full procedure.
+
+name = "open-remote-mcp-relay"          # must be globally unique in your Cloudflare account; change if taken
+main = "index.mjs"
+compatibility_date = "2026-08-06"
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "Coordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Coordinator"]
+
+[observability]
+enabled = false
+
+[vars]
+# Fail-closed master switch. Keep "no" until the admin key below is set and keys are registered.
+RELAY_ENABLED = "no"
+S4_FILE_OPS_ENABLED = "yes"
+# Absolute Unix-ms hard deadline. Example: 2030-01-01T00:00:00Z. For a trial use a value a few days ahead.
+WINDOW_DEADLINE_MS = "1893456000000"
+AUDIT_RETENTION_DAYS = "30"
+AUDIT_MAX_ROWS = "5000"
+# Application-level budgets (stay well under the free-tier platform limits of YOUR account).
+DAILY_TOTAL = "8000"
+DAILY_DEVICE = "5000"
+DAILY_AGENT = "2000"
+DAILY_ADMIN = "200"
+PER_MINUTE_TOTAL = "60"
+ANOMALY_WARN = "500"
+# Polling hint sent to the device agent (milliseconds). The verified value is 30000 (30 s).
+BASE_POLL_MS = "30000"
+ONLINE_WINDOW_MS = "120000"
+ROTATION_GRACE_MS = "86400000"
+REQUIRE_EXPLICIT_TASK_CANCEL = "1"
+# Replace with the values printed by: node scripts/configure/generate-keys.mjs
+ADMIN_KEY_ID = "admin-1"
+ADMIN_PUBLIC_KEY = "<88-hex-ed25519-spki-public-key-from-generate-keys>"

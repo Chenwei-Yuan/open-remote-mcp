@@ -1,0 +1,14 @@
+{
+  "_comment": "EXAMPLE ONLY. `node scripts/configure/build-site-env.mjs ...` produces the real file in secrets/site-env.json. Every value below is a placeholder; nothing here works as-is.",
+  "env": {
+    "S1_SITE_OWNER_ID": "<platform-user-id-of-the-site-owner, comma-separated if several>",
+    "S1_SITE_OWNER_EMAIL": "owner@example.com",
+    "S4_RELAY_URL": "https://open-remote-mcp-relay.example.workers.dev",
+    "S4_AGENT_ID": "my-agent-01",
+    "S4_AGENT_KEY_VERSION": "1",
+    "S4_AGENT_PRIVATE_KEY": "<64..200-hex-pkcs8-ed25519-private-key, store as a SECRET>",
+    "S4_DEVICE_ID": "win-home-01",
+    "S4_DEVICE_PUB": "<88-hex-ed25519-spki-public-key-printed-by-install-device.ps1>",
+    "S4_WINDOW_DEADLINE_MS": "0"
+  }
+}

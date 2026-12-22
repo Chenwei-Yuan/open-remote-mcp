@@ -1,0 +1,56 @@
+# Open Remote MCP — HTTPS relay Worker (Cloudflare Workers free plan, SQLite Durable Object).
+#
+# Before deploying:
+#   1. Replace ADMIN_PUBLIC_KEY with the 88-hex SPKI public key printed by
+#      `node scripts/configure/generate-keys.mjs` (admin-key.json -> public_key_hex).
+#   2. Keep RELAY_ENABLED = "no" until keys are registered; set it to "yes" only for
+#      the verification window (or after identity registration is complete).
+#   3. WINDOW_DEADLINE_MS is an absolute Unix-ms hard deadline enforced on every request.
+#      "1893456000000" = 2030-01-01T00:00:00Z. Use a near-future value for a temporary trial.
+#
+# Deploy:  npx wrangler deploy --config src/relay/wrangler.toml
+# Logs:    npx wrangler tail --config src/relay/wrangler.toml
+# Docs:    docs/deployment/cloudflare-relay.md
+
+name = "open-remote-mcp-relay"
+main = "index.mjs"
+compatibility_date = "2026-08-06"
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "Coordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Coordinator"]
+
+[observability]
+enabled = false
+
+[vars]
+# Master switch. "no" makes every business route fail closed with 503.
+RELAY_ENABLED = "no"
+# Enable the structured file tools (s4_*) in addition to backend_ping.
+S4_FILE_OPS_ENABLED = "yes"
+# Absolute hard deadline (Unix ms). 1893456000000 = 2030-01-01T00:00:00Z.
+WINDOW_DEADLINE_MS = "1893456000000"
+# Audit retention.
+AUDIT_RETENTION_DAYS = "30"
+AUDIT_MAX_ROWS = "5000"
+# Application-level budgets (below the Cloudflare free-tier daily limits).
+DAILY_TOTAL = "8000"
+DAILY_DEVICE = "5000"
+DAILY_AGENT = "2000"
+DAILY_ADMIN = "200"
+PER_MINUTE_TOTAL = "60"
+ANOMALY_WARN = "500"
+# Polling hints sent to the device agent.
+BASE_POLL_MS = "30000"
+ONLINE_WINDOW_MS = "120000"
+ROTATION_GRACE_MS = "86400000"
+# Task cancel must name an explicit task_id (never "cancel latest").
+REQUIRE_EXPLICIT_TASK_CANCEL = "1"
+# Admin Ed25519 identity (bootstrap owner). Replace before deploying.
+ADMIN_KEY_ID = "admin-1"
+ADMIN_PUBLIC_KEY = "REPLACE_WITH_88_HEX_ED25519_SPKI_PUBLIC_KEY"

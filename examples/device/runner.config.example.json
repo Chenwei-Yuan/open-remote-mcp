@@ -1,0 +1,19 @@
+{
+  "_comment": "EXAMPLE ONLY of <InstallDir>\\state\\runner.config.json. install-device.ps1 writes this file for you. Values are synthetic placeholders.",
+  "version": "1.0",
+  "account": "OpenRemoteMCPAgent",
+  "account_sid": "S-1-5-21-0000000000-0000000000-0000000000-1001",
+  "device_id": "win-home-01",
+  "relay_url": "https://open-remote-mcp-relay.example.workers.dev",
+  "proxy": "",
+  "key_version": "1",
+  "read_roots": "C:\\OpenRemoteMCPSandbox\\read",
+  "write_roots": "",
+  "max_read_bytes": "16384",
+  "max_write_bytes": "16384",
+  "max_search_results": "50",
+  "max_scan_bytes": "1048576",
+  "audit_file": "C:\\ProgramData\\OpenRemoteMCP\\audit\\s4_audit.jsonl",
+  "history_dir": "C:\\ProgramData\\OpenRemoteMCP\\history",
+  "protected_dirs": "C:\\ProgramData\\OpenRemoteMCP;C:\\ProgramData\\OpenRemoteMCP\\keys;C:\\ProgramData\\OpenRemoteMCP\\history;C:\\ProgramData\\OpenRemoteMCP\\audit;C:\\ProgramData\\OpenRemoteMCP\\state"
+}

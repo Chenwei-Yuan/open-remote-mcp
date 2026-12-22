@@ -1,0 +1,28 @@
+# Dependencies (reinstall with `npm ci`)
+node_modules/
+
+# Local secrets: keys, site env, admin credentials — NEVER commit
+secrets/
+*.local.json
+.env
+.env.*
+
+# Test / verification reports and scratch output
+tests/.reports/
+.ormcp-reports/
+
+# Wrangler / Cloudflare local state
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+.idea/
+.vscode/
+
+# Local logs
+*.log

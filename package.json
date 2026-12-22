@@ -1,0 +1,25 @@
+{
+  "name": "open-remote-mcp",
+  "version": "1.0.0-preview.1",
+  "private": true,
+  "description": "Self-hosted remote MCP bridge: AI assistant -> MCP endpoint -> HTTPS relay -> Windows device agent -> allow-listed file executor",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node tests/run-all.mjs",
+    "test:unit": "node tests/run-all.mjs --unit",
+    "test:integration": "node tests/run-all.mjs --integration",
+    "build:mcp-server": "node src/mcp-server/build.mjs",
+    "validate:mcp-server": "node src/mcp-server/validate-artifact.mjs",
+    "verify:local": "node scripts/verify/verify-local.mjs",
+    "verify:deployment": "node scripts/verify/verify-deployment.mjs",
+    "keys:generate": "node scripts/configure/generate-keys.mjs",
+    "admin": "node scripts/configure/relay-admin.mjs",
+    "scan:public": "node scripts/verify/scan-public-tree.mjs"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260730.0"
+  }
+}
