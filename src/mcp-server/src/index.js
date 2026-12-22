@@ -1,10 +1,10 @@
-// Open Remote MCP — MCP endpoint worker (ChatGPT Sites). Exposes 11 s4_* structured file tools.
+// Open Remote MCP — MCP endpoint worker source (Sites). Exposes s4_* structured file tools only.
 // 仅暴露结构化文件操作工具；无删除、无终端、无 Python、无任意 URL。
 // 凭据来自 Sites Secret：S4_RELAY_URL、S4_AGENT_ID、S4_AGENT_PRIVATE_KEY、S4_DEVICE_ID、
 // S4_DEVICE_PUB、S4_WINDOW_DEADLINE_MS；owner 门禁 S1_SITE_OWNER_ID（fail-closed）。
 const TIMEOUT_MS = 4000
 const MAX_RESP_BYTES = 32768
-import { S4_TOOL_OPS, validateS4TaskPayload } from '../../relay/s4_task_schema.mjs'
+import { S4_TOOL_OPS, S4_LIMITS, S4_TOOL_SCHEMAS, validateS4TaskPayload } from '../../relay/s4_task_schema.mjs'
 const HEX64 = /^[a-f0-9]{64}$/
 const HEX88 = /^[a-f0-9]{88}$/
 const HEX128 = /^[a-f0-9]{128}$/
@@ -60,32 +60,26 @@ async function readLimited(resp, max) {
   return { bytes: out, tooLarge: false }
 }
 
-const tool = (name, description, properties, required = []) => ({
+// V1.4：工具 inputSchema 直接复用共享 s4_task_schema.mjs（Sites/Relay/Agent/Executor 单一参数约束来源）。
+const tool = (name, description) => ({
   name, description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
+  inputSchema: S4_TOOL_SCHEMAS[name],
   annotations: { readOnlyHint: /^s4_(list|read|search_name|search_content|batch_read|device_status|task_status)$/.test(name), openWorldHint: true, destructiveHint: false, idempotentHint: !/^s4_(create|update|append|task_cancel)$/.test(name) }
 })
-const STR = { type: 'string', minLength: 1, maxLength: 1024 }
-const INT = { type: 'integer', minimum: 1, maximum: 1048576 }
 const TOOLS = [
-  tool('s4_device_status', '查询固定 Windows 设备在线状态；无参数，不读写文件。', {}),
-  tool('s4_list', '列出显式授权目录内的条目（不跟随链接）。', { path: STR, limit: { type: 'integer', minimum: 1, maximum: 1000 } }, ['path']),
-  tool('s4_read', '读取显式授权目录内单个文件；返回 base64 与 UTF-8 标记。', { path: STR, max_bytes: INT }, ['path']),
-  tool('s4_search_name', '在授权目录内按字面量搜索文件名（不跟随链接/硬链接）。', { root: STR, query: { type: 'string', minLength: 1, maxLength: 200 } }, ['root', 'query']),
-  tool('s4_search_content', '在授权目录内按字面量搜索文本内容（有字节与结果上限）。', { root: STR, query: { type: 'string', minLength: 1, maxLength: 200 }, max_file_bytes: INT }, ['root', 'query']),
-  tool('s4_create', '原子创建新文件；目标必须不存在且必须显式 expected_version:null。', { path: STR, text: { type: 'string', maxLength: 1048576 }, content_base64: { type: 'string', maxLength: 1400000 }, expected_version: { type: 'null' } }, ['path', 'expected_version']),
-  tool('s4_update', '按 expected_sha256 版本校验后原子替换文件；版本冲突拒绝覆盖。', { path: STR, text: { type: 'string', maxLength: 1048576 }, content_base64: { type: 'string', maxLength: 1400000 }, expected_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' } }, ['path', 'expected_sha256']),
-  tool('s4_append', '按 expected_sha256 版本校验后原子追加内容；版本冲突拒绝覆盖。', { path: STR, text: { type: 'string', maxLength: 1048576 }, content_base64: { type: 'string', maxLength: 1400000 }, expected_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' } }, ['path', 'expected_sha256']),
-  tool('s4_batch_read', '批量读取 1..20 个授权文件；单个失败不返回敏感细节。', { paths: { type: 'array', minItems: 1, maxItems: 20, items: STR } }, ['paths']),
-  tool('s4_task_status', '按显式 task_id 查询指定 S4 任务；归属/关联/操作类型/回执逐层校验，成功与失败回执均独立验证设备 Ed25519 签名。', {
-    task_id: { type: 'string', minLength: 36, maxLength: 36, pattern: UUID_V4.source },
-    tool: { type: 'string', enum: Object.keys(TOOL_TO_OP) }
-  }, ['task_id']),
-  tool('s4_task_cancel', '取消指定 task_id 且尚未开始运行的 S4 任务；运行中不强行取消。', {
-    task_id: { type: 'string', minLength: 36, maxLength: 36, pattern: UUID_V4.source }
-  }, ['task_id'])
+  tool('s4_device_status', '查询固定 Windows 设备在线状态与队列概况（等待/执行中数量、并发上限、异常租约）；无参数，不读写文件。'),
+  tool('s4_list', `列出显式授权目录内的条目（不跟随链接）；limit 1..${S4_LIMITS.maxListLimit}。`),
+  tool('s4_read', `读取授权目录内单个文件，成功后同一次工具调用尽量直接返回签名验证结果（设备有长轮询等待者时自动等待，最多约 12 秒；超时返回 S4_TASK_SUBMITTED 可再用 s4_task_status）。不带分页参数：整文件读取，max_bytes 为允许的最大文件字节数（1..${S4_LIMITS.maxReadBytes}，默认 ${S4_LIMITS.maxReadBytes}）；UTF-8 文本只返回 text（encoding=utf8，不再重复返回 content_base64），二进制返回 content_base64（encoding=base64）；超限返回 FILE_TOO_LARGE，绝不静默截断，请改用分页。分页读取二选一：①字节分页：offset_bytes（起始字节偏移，从 0 开始），可配 max_bytes（${4}..${S4_LIMITS.maxPageBytes}，默认 ${S4_LIMITS.maxPageBytes}），页边界自动避开 UTF-8 多字节字符截断；二进制按 base64 返回。②行分页：start_line（1 起始行号），可配 max_lines（默认 200，最大 ${S4_LIMITS.maxLinesPerPage}）；行分页禁止传 max_bytes；单行超过 ${S4_LIMITS.maxPageBytes} 字节返回 LINE_TOO_LONG，请改用字节分页；二进制返回 BINARY_FILE。分页返回：size/sha256/version/mode/offset_bytes/page_bytes/next_offset_bytes/has_more/eof/truncated/encoding/utf8_valid/text 或 content_base64（行模式另有 start_line/lines_returned/next_start_line/total_lines；字节模式不计算 total_lines）。读取后续页时传首页返回的 expected_sha256；文件变化返回 VERSION_CONFLICT，应重新从第 1 页读取，不得拼接不同版本。`),
+  tool('s4_search_name', '在授权目录内按字面量搜索文件名（不跟随链接/硬链接）。'),
+  tool('s4_search_content', `在授权目录内按字面量搜索文本内容（单文件最大 ${S4_LIMITS.maxReadBytes} 字节，有字节与结果上限）。`),
+  tool('s4_create', `原子创建新文件（text 与 content_base64 二选一，内容上限 ${S4_LIMITS.maxTextBytes} 字节）；目标必须不存在且必须显式 expected_version:null。写入在主线程同步原子提交，绝不自动重试。`),
+  tool('s4_update', `按 expected_sha256 版本校验后原子替换文件（内容上限 ${S4_LIMITS.maxTextBytes} 字节）；版本冲突拒绝覆盖；绝不自动重试。`),
+  tool('s4_append', `按 expected_sha256 版本校验后原子追加内容（追加内容上限 ${S4_LIMITS.maxTextBytes} 字节）；版本冲突拒绝覆盖；绝不自动重试。`),
+  tool('s4_batch_read', `批量读取 1..${S4_LIMITS.maxBatch} 个授权文件，每个文件只返回首页预览与分页元数据（默认 2048 字节，可传 max_bytes_per_file，范围 4..${S4_LIMITS.maxPageBytes}；全批内容总预算 6144 字节，预算用尽后的项仍返回元数据但 content_omitted=true）。这是预览模式，不再保证返回完整文件（preview_only=true）：items 中 eof=false/has_more=true/truncated=true 表示内容被截断，需按 next_offset_bytes + sha256 继续调用 s4_read 分页读取；仅 eof=true 且 truncated=false 才是完整内容。返回 preview_only/total_count/success_count/failed_count/batch_status(ALL_SUCCESS|PARTIAL_SUCCESS|ALL_FAILED)/total_bytes/items；items 按请求顺序：成功项含 index/ok/size/sha256/version/offset_bytes/page_bytes/next_offset_bytes/has_more/eof/truncated/encoding/text 或 content_base64，失败项含 index/ok=false/error.code/error.message。外层任务成功仅表示批量任务已执行并返回结果，业务成败必须看 batch_status 与各 item.ok。`),
+  tool('s4_task_status', '按显式 task_id 查询指定 S4 任务；归属/关联/操作类型/回执逐层校验，成功与失败回执均独立验证设备 Ed25519 签名。'),
+  tool('s4_task_cancel', '取消指定 task_id 且尚未开始运行的 S4 任务；运行中不强行取消。')
 ]
-const PAGE = '<!doctype html><html lang="en"><meta charset="utf-8"><title>Open Remote MCP</title><body><h1>Open Remote MCP</h1><p>Owner-only endpoint. MCP endpoint: POST /mcp (11 s4_* structured file tools; no delete, terminal or Python execution).</p></body></html>'
+const PAGE = '<!doctype html><html lang="en"><meta charset="utf-8"><title>Open Remote MCP</title><body><h1>Open Remote MCP</h1><p>Owner-only MCP endpoint: POST /mcp (11 structured s4_* file tools; shared schema, paged reads, single-turn wait, batch file read; no delete/terminal/Python).</p></body></html>'
 
 function cfg(env) {
   const relay = env?.S4_RELAY_URL, agentId = env?.S4_AGENT_ID, priv = env?.S4_AGENT_PRIVATE_KEY
@@ -103,10 +97,14 @@ function cfg(env) {
   if (deadlineRaw === undefined || deadlineRaw === null || deadlineRaw === '' || !Number.isSafeInteger(deadlineMs) || deadlineMs < 0) return { ok: false, error: 'S4_WINDOW_DEADLINE_MS 未配置或格式不符' }
   // V1.0 长期模式：显式配置 '0' 表示无窗口截止；任何正整数仍为绝对 Unix 毫秒截止，过期即 S4_WINDOW_CLOSED。
   const effectiveDeadlineMs = deadlineMs === 0 ? Number.MAX_SAFE_INTEGER : deadlineMs
-  return { ok: true, relay: u.origin, agentId, privateKeyHex: priv, keyVersion: kv, deviceId, devicePub, deadlineMs: effectiveDeadlineMs }
+  // V1.4 单轮同步等待：仅当 Relay 报告设备有活跃长轮询等待者时启用；0 关闭，上限 15000ms。
+  const syncRaw = env?.S4_SYNC_WAIT_MS
+  const syncNum = syncRaw === undefined || syncRaw === null || syncRaw === '' ? 12000 : Number(syncRaw)
+  if (!Number.isSafeInteger(syncNum) || syncNum < 0 || syncNum > 15000) return { ok: false, error: 'S4_SYNC_WAIT_MS 格式不符（0..15000）' }
+  return { ok: true, relay: u.origin, agentId, privateKeyHex: priv, keyVersion: kv, deviceId, devicePub, deadlineMs: effectiveDeadlineMs, syncWaitMs: syncNum }
 }
 
-async function signed(env, route, bodyObj) {
+async function signed(env, route, bodyObj, timeoutMs = TIMEOUT_MS) {
   const c = cfg(env)
   if (!c.ok) return { ok: false, error: c.error }
   if (!/^\/v1\/agent\/[a-z-]+$/.test(route)) return { ok: false, error: 'S4 路由不允许' }
@@ -114,7 +112,7 @@ async function signed(env, route, bodyObj) {
   const body = JSON.stringify(bodyObj), ts = Date.now(), nonce = randomHex(), bsha = await sha256Hex(body)
   const canonical = ['S3REQ1', 'agent', c.agentId, 'POST', route, String(ts), nonce, bsha].join('\n')
   let sig; try { sig = await signHex(c.privateKeyHex, canonical) } catch { return { ok: false, error: 'S4 服务端签名失败' } }
-  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), TIMEOUT_MS)
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), Math.max(TIMEOUT_MS, Number(timeoutMs) || 0))
   let resp, read
   try {
     resp = await fetch(c.relay + route, {
@@ -142,19 +140,64 @@ function validateToolArgs(name, args) {
   return v.ok ? { ok: true } : { ok: false, error: v.error }
 }
 
+const ERROR_HINTS = {
+  S4_FILE_TOO_LARGE: 'use s4_read offset_bytes or start_line paging (or larger max_bytes up to 16384 for complete read)',
+  S4_BAD_MAX_BYTES: 'max_bytes is 1..16384 for complete read, 4..8192 with offset_bytes, and forbidden with start_line',
+  S4_BAD_PAGINATION_ARGS: 'use either offset_bytes (byte paging) or start_line/max_lines (line paging)',
+  S4_RESULT_TOO_LARGE_USE_PAGINATION: 'complete read result too large; use offset_bytes or start_line paging',
+  S4_BINARY_FILE: 'binary file; use offset_bytes byte paging with content_base64',
+  S4_LINE_TOO_LONG: 'single line exceeds page limit; use offset_bytes byte paging'
+}
+
+// 统一的回执验签与结果渲染：task_status 与单轮同步等待共用，保证成功/失败语义完全一致。
+async function renderTask(c, t, { expectedTaskId, expectedTool } = {}) {
+  if (!isObj(t) || !UUID_V4.test(t.task_id || '') || typeof t.status !== 'string') return { state: 'invalid', result: err('S4 任务状态格式不符') }
+  if (expectedTaskId && t.task_id !== expectedTaskId) return { state: 'invalid', result: err('S4_TASK_MISMATCH') }
+  if (t.device_id !== c.deviceId) return { state: 'invalid', result: err('S4_DEVICE_MISMATCH') }
+  if (typeof t.client_request_id !== 'string' || !t.client_request_id.startsWith('site-')) return { state: 'invalid', result: err('S4_TASK_NOT_SITE_SUBMITTED') }
+  if (!TOOL_TO_OP[t.tool]) return { state: 'invalid', result: err('S4_TOOL_NOT_ALLOWED') }
+  if (expectedTool !== undefined && t.tool !== expectedTool) return { state: 'invalid', result: err('S4_TOOL_MISMATCH') }
+  if (t.status === 'success') {
+    if (!await verifyS4Receipt(t, c.devicePub, c.deviceId, 'success')) return { state: 'invalid', result: err(`S4_RECEIPT_INVALID task_id=${t.task_id}`) }
+    return { state: 'success', result: ok(`S4_TASK_SUCCESS task_id=${t.task_id} tool=${t.tool} receipt_verified=true result=${JSON.stringify(t.result.output)}`) }
+  }
+  if (t.status === 'failed') {
+    if (!await verifyS4Receipt(t, c.devicePub, c.deviceId, 'failed')) return { state: 'invalid', result: err(`S4_RECEIPT_INVALID task_id=${t.task_id}`) }
+    const code = typeof t.error_code === 'string' && t.error_code ? t.error_code : 'UNKNOWN'
+    const hint = ERROR_HINTS[code] ? ` hint=${ERROR_HINTS[code]}` : ''
+    return { state: 'failed', result: ok(`S4_TASK_FAILED task_id=${t.task_id} tool=${t.tool} receipt_verified=true error_code=${code}${hint}`) }
+  }
+  return { state: 'pending', result: ok(`S4_TASK_${String(t.status).toUpperCase()} task_id=${t.task_id} tool=${t.tool}`) }
+}
+
 async function submitTool(env, name, args) {
   const v = validateToolArgs(name, args)
   if (!v.ok) return err(`S4 参数拒绝：${v.error}`)
   const op = TOOL_TO_OP[name]
   if (!op) return err('S4 工具不允许')
+  const c = cfg(env); if (!c.ok) return err(c.error)
   const clean = { ...args }
+  const ttlRaw = Number(env?.S4_TASK_TTL_SECONDS)
+  const ttlSeconds = Number.isSafeInteger(ttlRaw) && ttlRaw >= 1 && ttlRaw <= 900 ? ttlRaw : 90
   const r = await signed(env, '/v1/agent/task-submit', {
-    client_request_id: 'site-' + randomHex(), device_id: cfg(env).deviceId, tool: name, payload: { op, args: clean }, ttl_seconds: 90
+    client_request_id: 'site-' + randomHex(), device_id: c.deviceId, tool: name, payload: { op, args: clean }, ttl_seconds: ttlSeconds
   })
   if (!r.ok) return err(r.error)
   const t = r.data.task
-  if (!isObj(t) || !UUID_V4.test(t.task_id || '') || t.tool !== name || t.device_id !== r.cfg.deviceId) return err('S4 任务响应格式不符')
-  return ok(`S4_TASK_SUBMITTED task_id=${t.task_id} tool=${name} state=${t.status} device_online=${r.data.device_online === true}`)
+  if (!isObj(t) || !UUID_V4.test(t.task_id || '') || t.tool !== name || t.device_id !== c.deviceId) return err('S4 任务响应格式不符')
+  // V1.4 单轮闭环：仅当设备端有活跃长轮询等待者时同步等待终态；只轮询/等待，绝不重复提交或自动重试。
+  if (r.data.device_waiting === true && c.syncWaitMs > 0) {
+    const w = await signed(env, '/v1/agent/task-wait', { task_id: t.task_id, wait_ms: c.syncWaitMs }, c.syncWaitMs + 6000)
+    if (w.ok && isObj(w.data.task)) {
+      const rendered = await renderTask(w.cfg || c, w.data.task, { expectedTaskId: t.task_id, expectedTool: name })
+      if (rendered.state === 'success' || rendered.state === 'failed' || rendered.state === 'invalid') return rendered.result
+      const st = typeof w.data.task.status === 'string' ? w.data.task.status : 'queued'
+      return ok(`S4_TASK_SUBMITTED task_id=${t.task_id} tool=${name} state=${st} device_online=${r.data.device_online === true} ttl_seconds=${ttlSeconds} waited_ms=${Number.isSafeInteger(w.data.waited_ms) ? w.data.waited_ms : c.syncWaitMs} not_finished=true`)
+    }
+    // task-wait 网络/网关失败：任务可能已经提交，绝不重试提交；明确返回 task_id 供查询。
+    return ok(`S4_TASK_SUBMITTED task_id=${t.task_id} tool=${name} state=${t.status} device_online=${r.data.device_online === true} ttl_seconds=${ttlSeconds} wait_error=${w.ok ? 'invalid_wait_response' : w.error}`)
+  }
+  return ok(`S4_TASK_SUBMITTED task_id=${t.task_id} tool=${name} state=${t.status} device_online=${r.data.device_online === true} ttl_seconds=${ttlSeconds}`)
 }
 
 // 回执独立验签：success 与 failed 分别校验消息字段绑定 task_id/lease_uuid/device_id/status 与结果哈希。
@@ -202,27 +245,8 @@ async function taskStatus(env, args) {
   // 只调用按 task_id 精确查询的 /v1/agent/task-status；不再调用 task-latest，避免串到其他会话任务。
   const r = await signed(env, '/v1/agent/task-status', { task_id: p.taskId })
   if (!r.ok) return err(r.status === 404 ? 'S4_TASK_NOT_FOUND' : r.error)
-  const t = r.data.task
-  if (!isObj(t) || !UUID_V4.test(t.task_id || '') || typeof t.status !== 'string') return err('S4 任务状态格式不符')
-  // 请求关联：返回 task_id 必须等于请求 task_id。
-  if (t.task_id !== p.taskId) return err('S4_TASK_MISMATCH')
-  // 归属校验：设备绑定；client_request_id 必须为本 Sites 提交链路（site- 前缀），运营/自动测试任务不可查询。
-  if (t.device_id !== c.deviceId) return err('S4_DEVICE_MISMATCH')
-  if (typeof t.client_request_id !== 'string' || !t.client_request_id.startsWith('site-')) return err('S4_TASK_NOT_SITE_SUBMITTED')
-  // 操作类型：task.tool 必须在文件操作白名单；入参 tool 给定时必须与 task.tool 相等，否则拒绝且不泄露结果。
-  if (!TOOL_TO_OP[t.tool]) return err('S4_TOOL_NOT_ALLOWED')
-  if (p.tool !== undefined && t.tool !== p.tool) return err('S4_TOOL_MISMATCH')
-
-  if (t.status === 'success') {
-    if (!await verifyS4Receipt(t, c.devicePub, c.deviceId, 'success')) return err(`S4_RECEIPT_INVALID task_id=${t.task_id}`)
-    return ok(`S4_TASK_SUCCESS task_id=${t.task_id} tool=${t.tool} receipt_verified=true result=${JSON.stringify(t.result.output)}`)
-  }
-  if (t.status === 'failed') {
-    if (!await verifyS4Receipt(t, c.devicePub, c.deviceId, 'failed')) return err(`S4_RECEIPT_INVALID task_id=${t.task_id}`)
-    const code = typeof t.error_code === 'string' && t.error_code ? t.error_code : 'UNKNOWN'
-    return ok(`S4_TASK_FAILED task_id=${t.task_id} tool=${t.tool} receipt_verified=true error_code=${code}`)
-  }
-  return ok(`S4_TASK_${String(t.status).toUpperCase()} task_id=${t.task_id} tool=${t.tool}`)
+  const rendered = await renderTask(c, r.data.task, { expectedTaskId: p.taskId, expectedTool: p.tool })
+  return rendered.result
 }
 
 async function taskCancel(env, args) {
@@ -269,7 +293,7 @@ export default {
     if (method === 'initialize') {
       const pv = typeof params?.protocolVersion === 'string' ? params.protocolVersion : ''
       const supported = ['2025-03-26', '2025-06-18', '2025-11-25', '2026-07-28']
-      return reply({ protocolVersion: supported.includes(pv) ? pv : '2026-07-28', capabilities: { tools: {} }, serverInfo: { name: 'open-remote-mcp', version: '1.0.0' } })
+      return reply({ protocolVersion: supported.includes(pv) ? pv : '2026-07-28', capabilities: { tools: {} }, serverInfo: { name: 'open-remote-mcp', version: '1.5.0' } })
     }
     if (method === 'ping') return reply({})
     if (method === 'tools/list') return reply({ tools: TOOLS })
@@ -287,7 +311,11 @@ export default {
         if (!r.ok) return reply(err(r.error))
         const d = r.data.device
         if (!isObj(d) || d.device_id !== c.deviceId) return reply(err('S4 设备状态格式不符'))
-        return reply(ok(`S4_DEVICE_${String(d.state || '').toUpperCase()} device_id=${d.device_id} pressure=${d.budget_pressure} poll_after_ms=${d.poll_after_ms}`))
+        // V1.1：追加队列/并发/异常租约聚合计数（绝不含其它会话的任务内容、文件路径或结果）。
+        const n = v => (Number.isSafeInteger(v) && v >= 0 ? v : 0)
+        const svc = typeof d.service_state === 'string' && /^[a-z_]{1,20}$/.test(d.service_state) ? d.service_state : 'unknown'
+        const lastErr = typeof d.last_error === 'string' && /^[A-Z0-9_]{1,64}$/.test(d.last_error) ? ` last_error=${d.last_error}` : ''
+        return reply(ok(`S4_DEVICE_${String(d.state || '').toUpperCase()} device_id=${d.device_id} pressure=${d.budget_pressure} poll_after_ms=${d.poll_after_ms} service_state=${svc} queued=${n(d.queued_tasks)} active=${n(d.active_tasks)} max_concurrent=${n(d.max_concurrent) || 1} device_concurrency=${n(d.device_concurrency) || 1} abnormal_leases=${n(d.abnormal_leases)} waiting_pollers=${n(d.waiting_pollers)}${lastErr}`))
       }
       if (name === 's4_task_status') return reply(await taskStatus(env, args))
       if (name === 's4_task_cancel') return reply(await taskCancel(env, args))

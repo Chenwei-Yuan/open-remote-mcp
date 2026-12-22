@@ -4,7 +4,7 @@
 > 使用方法：把本文件（或整个仓库）交给 Codex、Claude Code 或任何具备本地终端执行能力的 AI，并说：
 > **"按 `AI_DEPLOYMENT.zh-CN.md` 完成部署，遇到只能由我本人完成的步骤再停下来告诉我。"**
 >
-> - 适用版本：`1.0.0-preview.1`（Preview）
+> - 适用版本：`1.0.0-preview.2`（Preview）
 > - 已验证平台：**Windows 10/11 x64**（PowerShell 5.1+、Node.js 20+，在 Node 22 上实测）、
 >   Cloudflare Workers（免费计划 + SQLite Durable Object）、ChatGPT Sites 私有站点 + 自定义连接器。
 >   其他操作系统、其他 MCP 客户端**未经测试，不得宣称支持**。
@@ -517,7 +517,7 @@ node scripts/configure/relay-admin.mjs overview --relay $R
 ```markdown
 # Open Remote MCP 部署报告
 
-- 版本：1.0.0-preview.1 ｜ 部署日期：<YYYY-MM-DD> ｜ 执行环境：<Windows 版本> / PowerShell <x> / Node <x>
+- 版本：1.0.0-preview.2 ｜ 部署日期：<YYYY-MM-DD> ｜ 执行环境：<Windows 版本> / PowerShell <x> / Node <x>
 - 结果：<全部完成 / 部分完成（列出被阻塞阶段及原因）>
 
 ## 环境识别表

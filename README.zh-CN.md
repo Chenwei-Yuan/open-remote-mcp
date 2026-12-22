@@ -164,7 +164,7 @@ node scripts/configure/build-site-env.mjs --relay-url "https://<your-relay>.work
 
 ## 当前版本与已知限制
 
-- **版本 `1.0.0-preview.1`（Preview 预览版）。** 从干净副本出发，离线验收、本地端到端（真实本地 HTTP 中继 +
+- **版本 `1.0.0-preview.2`（Preview 预览版）。** 从干净副本出发，离线验收、本地端到端（真实本地 HTTP 中继 +
   真实设备代理 + 验签回执）及运维工具测试全部通过。公网验收（`AI_DEPLOYMENT.zh-CN.md` 第 7 章 C–F 阶段）
   需要你在自己的账号上执行；维护者私下的生产部署证据不随仓库发布。
 - 设备端仅支持 Windows；每个端点配置为单所有者 + 单设备。

@@ -35,6 +35,7 @@ const ALLOW = {
 
 function walk(dir, out = []) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === '.git') continue
     if (ent.isDirectory()) {
       if (SKIP_DIRS.has(ent.name)) continue
       walk(path.join(dir, ent.name), out)

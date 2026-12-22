@@ -5,6 +5,30 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 [Semantic Versioning](https://semver.org/). Pre-release identifiers (`-preview.N`, `-rc.N`) mark builds that have
 not yet passed the public-network acceptance on the user's own accounts (see `AI_DEPLOYMENT.md` §8).
 
+## [1.0.0-preview.2] — 2026-12-22 — Preview
+
+Second public preview: syncs the production-validated single-turn and large-file improvements.
+
+### Added
+
+- Single-turn task-wait path: `task-wait` agent endpoint, device long-poll (up to 25 s), MCP tool internal wait
+  (default 12 s), and persistent device worker pool for concurrent tasks. Ordinary reads can complete in one
+  tool call without a follow-up message; timed-out tasks remain queryable by the original `task_id`.
+- Large-file paged reads with byte-offset and line-based paging, UTF-8 boundary safety, page-level
+  `sha256`/`version` metadata, `next_offset_bytes`/`next_start_line`, and version-change detection.
+- Shared S4 task schema/limits validation across MCP, relay, agent and executor; batch read now returns bounded
+  previews with explicit page metadata instead of silently truncating.
+- Compact UTF-8 responses: text reads return `text` only, binary reads return `content_base64` only.
+
+### Changed
+
+- Updated public-tree scanner to skip the `.git` worktree pointer file.
+- Public test suite adapted for the shared schema and public import paths (249 checks passing locally).
+
+### Security / privacy
+
+- No new write/delete/terminal capabilities; read-only default and existing path/permission isolation are
+  preserved. Public-network acceptance on an operator's own accounts is still required.
 ## [1.0.0-preview.1] — 2026-12-22 — Preview
 
 First public source release. Clean export (new history) of the privately developed and operated V1.0 prototype.

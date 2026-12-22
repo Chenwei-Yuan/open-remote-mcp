@@ -1,6 +1,6 @@
-// Open Remote MCP relay Worker + SQLite Durable Object (single coordinator, persistent task state machine, budgets, identities).
-// Execution surface: backend_ping plus allow-listed structured file operations (s4_*) when S4_FILE_OPS_ENABLED = "yes".
-// Fail-closed by default: keep RELAY_ENABLED = "no" in wrangler.toml until identities are registered and the deployment is verified.
+// S3 长期通信 Worker + SQLite Durable Object（单协调器、持久任务状态机、预算与身份）。
+// 安全边界：本 Worker 只接受 backend_ping 合成任务；不提供文件、shell、URL 参数。
+// 部署前默认关闭：wrangler.toml 中 RELAY_ENABLED="no"；经董事长批准后才可改为 "yes"。
 
 import { DurableObject } from 'cloudflare:workers'
 import {
@@ -12,7 +12,7 @@ import {
 import { limitsFromEnv, utcDay, utcMinute, adaptivePollMs, budgetRatio, pressureFromRatio, FREE_PLATFORM } from './budget_rules.mjs'
 import { S4_TOOL_OPS, S4_LIMITS, validateS4TaskPayload, validateS4Result } from './s4_task_schema.mjs'
 
-const VERSION = '1.0.0'
+const VERSION = '1.5.0'
 const MAX_BODY_BYTES = 8192
 const MAX_TASK_TTL_SECONDS = 900
 const DEFAULT_TASK_TTL_SECONDS = 90
@@ -20,6 +20,13 @@ const LEASE_MS = 30000
 const ONLINE_WINDOW_MS_DEFAULT = 180000
 const MAX_INFLIGHT_PER_AGENT = 50
 const MAX_INFLIGHT_PER_DEVICE = 20
+// V1.1 多会话并发：单台设备同时执行的任务上限（受部署环境变量与设备上报槽位双重限制）。
+const MAX_DEVICE_CONCURRENCY_CAP = 8
+const POLL_BATCH_MAX = 8
+// V1.4：单轮同步等待与设备长轮询的上限（每次请求只计一次预算；等待循环不重复消耗额度）。
+const MAX_AGENT_WAIT_MS = 15000
+const MAX_DEVICE_WAIT_MS = 25000
+const WAIT_STEP_MS = 120
 const CLOCK_TOLERANCE_MS = 120000
 const CLOCK_ROLLBACK_MS = 300000
 const HEX88_RE = /^[a-f0-9]{88}$/
@@ -129,6 +136,10 @@ export class Coordinator extends DurableObject {
     this.ctx = ctx
     this.env = env
     this.sql = ctx.storage.sql
+    // V1.4：当前持有长轮询 /device/poll 的等待者；仅进程内状态，不写存储、不额外消耗预算。
+    this._waitingPollers = new Map()
+    // V1.4：设备最近一次 /device/poll 自报的并发槽位数（旧设备未上报按 1 处理），仅进程内状态。
+    this._deviceConcurrency = new Map()
     this.initSchema()
   }
 
@@ -549,11 +560,12 @@ export class Coordinator extends DurableObject {
       // ----- agent -----
       case '/v1/agent/task-submit': return this.agentTaskSubmit(body, keyId, now, admission)
       case '/v1/agent/task-status': return this.agentTaskStatus(body, keyId, now)
+      case '/v1/agent/task-wait': return await this.agentTaskWait(body, keyId, now)
       case '/v1/agent/task-latest': return this.agentTaskLatest(body, keyId, now)
       case '/v1/agent/task-cancel': return this.agentTaskCancel(body, keyId, now)
       case '/v1/agent/device-status': return this.agentDeviceStatus(body, now)
       // ----- device -----
-      case '/v1/device/poll': return this.devicePoll(body, keyId, now, admission)
+      case '/v1/device/poll': return await this.devicePoll(body, keyId, now, admission)
       case '/v1/device/start': return this.deviceStart(body, keyId, now)
       case '/v1/device/receipt': return this.deviceReceipt(body, keyId, auth, now)
       case '/v1/device/offline': return this.deviceOffline(body, keyId, now)
@@ -735,13 +747,12 @@ export class Coordinator extends DurableObject {
     return { ok: true, normalized: payload.nonce === undefined ? {} : { nonce: payload.nonce } }
   }
 
-  taskView(row, now) {
+  taskView(row, now, { includePayload = true } = {}) {
     const out = {
       task_id: row.task_id,
       client_request_id: row.client_request_id,
       device_id: row.device_id,
       tool: row.tool,
-      payload: JSON.parse(row.payload_json),
       status: row.status,
       created_at: row.created_at,
       expires_at: row.expires_at,
@@ -749,6 +760,8 @@ export class Coordinator extends DurableObject {
       started_at: row.started_at,
       completed_at: row.completed_at
     }
+    // 状态/等待响应不需要回显任务入参（最大 32KB，且与结果无关）；设备 poll 仍返回完整 payload。
+    if (includePayload) out.payload = JSON.parse(row.payload_json)
     if (row.status === 'success' || row.status === 'failed') {
       out.result = row.result_json ? JSON.parse(row.result_json) : null
       out.error_code = row.error_code
@@ -830,7 +843,9 @@ export class Coordinator extends DurableObject {
     this.audit(now, `agent:${agentId}`, 'task.submit', id, { device_id, tool, client_request_id: client_request_id ?? null, ttl_seconds: ttl })
     const row = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', id).toArray()[0]
     const devOnline = dev.online === 1 && dev.last_poll_at !== null && now - dev.last_poll_at <= (Number(this.env.ONLINE_WINDOW_MS) > 0 ? Number(this.env.ONLINE_WINDOW_MS) : ONLINE_WINDOW_MS_DEFAULT)
-    return { status: 200, body: { ok: true, task: this.taskView(row, now), device_online: devOnline, poll_after_ms: admission.pollAfter } }
+    // V1.4：告诉 Sites 设备端当前是否有活跃长轮询等待者；有则可安全做单轮同步等待。
+    const deviceWaiting = (this._waitingPollers.get(device_id) || 0) > 0
+    return { status: 200, body: { ok: true, task: this.taskView(row, now), device_online: devOnline, device_waiting: deviceWaiting, poll_after_ms: admission.pollAfter } }
   }
 
   agentTaskStatus(body, agentId, now) {
@@ -839,7 +854,38 @@ export class Coordinator extends DurableObject {
     if (typeof task_id !== 'string' || !TASK_ID_RE.test(task_id)) return { status: 400, body: { ok: false, error: 'BAD_TASK_ID' } }
     const row = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', task_id).toArray()[0]
     if (!row || row.agent_id !== agentId) return { status: 404, body: { ok: false, error: 'TASK_NOT_FOUND' } }
-    return { status: 200, body: { ok: true, task: this.taskView(row, now) } }
+    return { status: 200, body: { ok: true, task: this.taskView(row, now, { includePayload: false }) } }
+  }
+
+  // V1.4：单轮调用闭环——Sites 在同一个 tool call 内等待任务终态（有界 wait_ms），只消耗 1 次 Agent 请求预算。
+  async agentTaskWait(body, agentId, now) {
+    this.expireDue(now)
+    const { task_id, wait_ms } = body
+    if (typeof task_id !== 'string' || !TASK_ID_RE.test(task_id)) return { status: 400, body: { ok: false, error: 'BAD_TASK_ID' } }
+    let waitMs = 0
+    if (wait_ms !== undefined) {
+      if (!Number.isSafeInteger(wait_ms) || wait_ms < 0 || wait_ms > MAX_AGENT_WAIT_MS) return { status: 400, body: { ok: false, error: 'BAD_WAIT_MS' } }
+      waitMs = wait_ms
+    }
+    let row = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', task_id).toArray()[0]
+    if (!row || row.agent_id !== agentId) return { status: 404, body: { ok: false, error: 'TASK_NOT_FOUND' } }
+    const started = Date.now()
+    let t = now
+    if (waitMs > 0 && !isTerminal(row.status)) {
+      while (true) {
+        const elapsed = Date.now() - started
+        if (elapsed >= waitMs) break
+        await new Promise(r => setTimeout(r, Math.min(WAIT_STEP_MS, waitMs - elapsed)))
+        const e2 = Date.now() - started
+        t = now + e2
+        this.expireDue(t)
+        row = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', task_id).toArray()[0]
+        if (!row || isTerminal(row.status)) break
+      }
+    }
+    const waited = Math.max(0, Date.now() - started)
+    const terminal = !!row && isTerminal(row.status)
+    return { status: 200, body: { ok: true, task: this.taskView(row, t, { includePayload: false }), waited_ms: waited, timed_out: !terminal } }
   }
 
   agentTaskLatest(body, agentId, now) {
@@ -878,23 +924,60 @@ export class Coordinator extends DurableObject {
     return { status: 200, body: { ok: true, task: this.taskView(updated, now) } }
   }
 
+  deviceMaxConcurrent() {
+    const n = Number(this.env.DEVICE_MAX_CONCURRENT)
+    return Number.isFinite(n) && n >= 1 ? Math.min(MAX_DEVICE_CONCURRENCY_CAP, Math.floor(n)) : 1
+  }
+
+  deviceQueueCounts(deviceId, now) {
+    const rows = this.sql.exec("SELECT status, lease_expires_at FROM tasks WHERE device_id=? AND status IN ('queued','claimed','running')", deviceId).toArray()
+    let queued = 0; let active = 0; let abnormal = 0
+    for (const r of rows) {
+      if (r.status === 'queued') queued += 1
+      else {
+        active += 1
+        if (r.lease_expires_at !== null && r.lease_expires_at <= now) abnormal += 1
+      }
+    }
+    return { queued, active, abnormal }
+  }
+
   deviceStatusObject(dev, now) {
     const onlineWindow = Number(this.env.ONLINE_WINDOW_MS) > 0 ? Number(this.env.ONLINE_WINDOW_MS) : ONLINE_WINDOW_MS_DEFAULT
     const explicitOffline = dev.offline_at !== null && (dev.last_poll_at === null || dev.offline_at >= dev.last_poll_at)
     const online = dev.status === 'active' && dev.online === 1 && !explicitOffline && dev.last_poll_at !== null && now - dev.last_poll_at <= onlineWindow
     const budget = this.currentBudgetView(now)
+    const counts = this.deviceQueueCounts(dev.device_id, now)
+    const maxConcurrent = this.deviceMaxConcurrent()
+    // 仅聚合计数，绝不返回其它会话的任务内容/路径/结果。
+    const serviceState = !online ? 'offline' : (budget.pressure !== 'normal' ? 'limited' : counts.queued > 0 ? 'queued' : counts.active > 0 ? 'busy' : 'idle')
+    const lastRejected = this.sql.exec("SELECT ts, detail FROM audit WHERE actor=? AND action IN ('request.rejected','request.internal_error') ORDER BY seq DESC LIMIT 1", `device:${dev.device_id}`).toArray()[0]
+    let lastError = null; let lastErrorAt = null
+    if (lastRejected) {
+      lastErrorAt = lastRejected.ts
+      try { lastError = JSON.parse(lastRejected.detail)?.error || JSON.parse(lastRejected.detail)?.code || null } catch { lastError = null }
+    }
     return {
       device_id: dev.device_id,
       configured: true,
       status: dev.status,
       online,
       state: online ? 'online' : 'offline',
+      service_state: serviceState,
       last_seen_at: dev.last_poll_at,
       last_poll_age_ms: dev.last_poll_at === null ? null : now - dev.last_poll_at,
       explicit_offline: explicitOffline,
       key_version: dev.key_version,
       budget_pressure: budget.pressure,
-      poll_after_ms: budget.poll_after_ms
+      poll_after_ms: budget.poll_after_ms,
+      queued_tasks: counts.queued,
+      active_tasks: counts.active,
+      max_concurrent: maxConcurrent,
+      device_concurrency: this._deviceConcurrency.get(dev.device_id) || 1,
+      waiting_pollers: this._waitingPollers.get(dev.device_id) || 0,
+      abnormal_leases: counts.abnormal,
+      last_error_at: lastErrorAt,
+      last_error: lastError
     }
   }
 
@@ -907,46 +990,96 @@ export class Coordinator extends DurableObject {
   }
 
   // ---------- device handlers ----------
-  devicePoll(body, deviceId, now, admission) {
-    if (body.device_id !== undefined && body.device_id !== deviceId) return { status: 403, body: { ok: false, error: 'DEVICE_MISMATCH' } }
-    this.expireDue(now)
-    // 标记在线并更新最后通信时间（设备行写入；预算行写入另计 1 行，保留余量）。
-    this.sql.exec('UPDATE devices SET last_poll_at=?, online=1, offline_at=NULL, updated_at=? WHERE device_id=?', now, now, deviceId)
-
-    const inflight = this.sql.exec("SELECT * FROM tasks WHERE device_id=? AND status IN ('claimed','running') ORDER BY claimed_at ASC LIMIT 1", deviceId).toArray()[0]
-    if (inflight) {
-      // 不重复下发已领取任务：设备若丢失租约，只能等待 unknown 或重提新任务。
-      return { status: 200, body: { ok: true, task: null, in_flight: true, poll_after_ms: admission.pollAfter, server_time: now } }
-    }
-    const candidate = this.sql.exec("SELECT * FROM tasks WHERE device_id=? AND status='queued' AND expires_at > ? ORDER BY created_at ASC, rowid ASC LIMIT 1", deviceId, now).toArray()[0]
-    if (!candidate) {
-      return { status: 200, body: { ok: true, task: null, poll_after_ms: admission.pollAfter, server_time: now } }
-    }
-    const leaseId = crypto.randomUUID()
-    const leaseExpiresAt = now + LEASE_MS
-    this.sql.exec(
-      "UPDATE tasks SET status='claimed', lease_id=?, lease_expires_at=?, claimed_at=? WHERE task_id=? AND status='queued' AND expires_at > ?",
-      leaseId, leaseExpiresAt, now, candidate.task_id, now
-    )
-    const claimed = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', candidate.task_id).toArray()[0]
-    if (!claimed || claimed.status !== 'claimed' || claimed.lease_id !== leaseId) {
-      return { status: 200, body: { ok: true, task: null, poll_after_ms: admission.pollAfter, server_time: now } }
-    }
-    this.audit(now, `device:${deviceId}`, 'task.claimed', claimed.task_id, { lease_expires_at: leaseExpiresAt })
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        task: {
+  _claimDeviceTasks(deviceId, now, maxConc) {
+    const before = this.deviceQueueCounts(deviceId, now)
+    const slots = Math.max(0, maxConc - before.active)
+    const tasks = []
+    if (slots > 0) {
+      const candidates = this.sql.exec("SELECT * FROM tasks WHERE device_id=? AND status='queued' AND expires_at > ? ORDER BY created_at ASC, rowid ASC LIMIT ?", deviceId, now, Math.min(slots, POLL_BATCH_MAX)).toArray()
+      for (const candidate of candidates) {
+        const leaseId = crypto.randomUUID()
+        const leaseExpiresAt = now + LEASE_MS
+        this.sql.exec(
+          "UPDATE tasks SET status='claimed', lease_id=?, lease_expires_at=?, claimed_at=? WHERE task_id=? AND status='queued' AND expires_at > ?",
+          leaseId, leaseExpiresAt, now, candidate.task_id, now
+        )
+        const claimed = this.sql.exec('SELECT * FROM tasks WHERE task_id=?', candidate.task_id).toArray()[0]
+        if (!claimed || claimed.status !== 'claimed' || claimed.lease_id !== leaseId) continue
+        this.audit(now, `device:${deviceId}`, 'task.claimed', claimed.task_id, { lease_expires_at: leaseExpiresAt })
+        tasks.push({
           task_id: claimed.task_id,
           tool: claimed.tool,
           payload: JSON.parse(claimed.payload_json),
           lease_id: leaseId,
           lease_expires_at: leaseExpiresAt,
           expires_at: claimed.expires_at
-        },
+        })
+      }
+    }
+    return { tasks, counts: this.deviceQueueCounts(deviceId, now) }
+  }
+
+  async devicePoll(body, deviceId, now, admission) {
+    if (body.device_id !== undefined && body.device_id !== deviceId) return { status: 403, body: { ok: false, error: 'DEVICE_MISMATCH' } }
+    let waitMs = 0
+    if (body.wait_ms !== undefined) {
+      if (!Number.isSafeInteger(body.wait_ms) || body.wait_ms < 0 || body.wait_ms > MAX_DEVICE_WAIT_MS) return { status: 400, body: { ok: false, error: 'BAD_WAIT_MS' } }
+      waitMs = body.wait_ms
+    }
+    this.expireDue(now)
+    // 标记在线并更新最后通信时间（设备行写入；预算行写入另计 1 行，保留余量）。
+    this.sql.exec('UPDATE devices SET last_poll_at=?, online=1, offline_at=NULL, updated_at=? WHERE device_id=?', now, now, deviceId)
+
+    // V1.1：允许设备在一次轮询中按自身并发槽位领取多个独立任务（逐任务独立租约，租约过期只影响对应任务）。
+    // 旧版 V1.0 设备不上报 concurrency → 上限按 1 处理，保持原行为（不重复下发已领取任务）。
+    // V1.4：新设备可带 wait_ms 做长轮询；有任务立即领取，空闲时最多挂起 25s（单次请求只计一次预算）。
+    // 旧设备不带 wait_ms → 立即返回，保持 V1.0/V1.1 行为。
+    const envMax = this.deviceMaxConcurrent()
+    const reqConc = Number.isSafeInteger(body.concurrency) && body.concurrency >= 1 ? Math.min(MAX_DEVICE_CONCURRENCY_CAP, body.concurrency) : 1
+    this._deviceConcurrency.set(deviceId, reqConc)
+    const maxConc = Math.min(envMax, reqConc)
+    const started = Date.now()
+    let t = now
+    let res = this._claimDeviceTasks(deviceId, t, maxConc)
+    if (res.tasks.length === 0 && waitMs > 0) {
+      this._waitingPollers.set(deviceId, (this._waitingPollers.get(deviceId) || 0) + 1)
+      try {
+        while (true) {
+          const elapsed = Date.now() - started
+          if (elapsed >= waitMs) break
+          const dev = this.sql.exec('SELECT status FROM devices WHERE device_id=?', deviceId).toArray()[0]
+          if (!dev || dev.status !== 'active') break
+          if (this.getMeta('emergency_stop') === '1') break
+          await new Promise(r => setTimeout(r, Math.min(WAIT_STEP_MS, waitMs - elapsed)))
+          t = now + (Date.now() - started)
+          this.expireDue(t)
+          res = this._claimDeviceTasks(deviceId, t, maxConc)
+          if (res.tasks.length > 0) break
+        }
+      } finally {
+        const n = (this._waitingPollers.get(deviceId) || 1) - 1
+        if (n > 0) this._waitingPollers.set(deviceId, n)
+        else this._waitingPollers.delete(deviceId)
+      }
+      if (res.tasks.length === 0) t = now + (Date.now() - started)
+    }
+    if (res.tasks.length > 0) t = now + (Date.now() - started)
+    // 长轮询返回时刷新最后通信时间，避免在线窗口因挂起而老化。
+    this.sql.exec('UPDATE devices SET last_poll_at=?, online=1, offline_at=NULL, updated_at=? WHERE device_id=?', t, t, deviceId)
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        // task 字段保留给 V1.0 设备端；tasks 为 V1.1 批量字段（可能为空数组）。
+        task: res.tasks.length > 0 ? res.tasks[0] : null,
+        tasks: res.tasks,
+        in_flight: res.counts.active > 0,
+        active_tasks: res.counts.active,
+        queued_tasks: res.counts.queued,
+        max_concurrent: maxConc,
         poll_after_ms: admission.pollAfter,
-        server_time: now
+        long_poll_ms: waitMs,
+        server_time: t
       }
     }
   }

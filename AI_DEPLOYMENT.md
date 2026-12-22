@@ -6,7 +6,7 @@
 > terminal access, and say:
 > **"Deploy Open Remote MCP by following `AI_DEPLOYMENT.md`. Stop and tell me only at the steps that only I can do."**
 >
-> - Applies to version `1.0.0-preview.1` (Preview).
+> - Applies to version `1.0.0-preview.2` (Preview).
 > - Verified platform: **Windows 10/11 x64** (PowerShell 5.1+, Node.js 20+, tested on Node 22),
 >   Cloudflare Workers (free plan + SQLite Durable Object), a private ChatGPT Sites site + custom connector.
 >   Other operating systems and other MCP clients are **untested and must not be claimed as supported**.
@@ -583,7 +583,7 @@ remove site env vars → report to the user.
 ```markdown
 # Open Remote MCP deployment report
 
-- Version: 1.0.0-preview.1 | Date: <YYYY-MM-DD> | Environment: <Windows build> / PowerShell <x> / Node <x>
+- Version: 1.0.0-preview.2 | Date: <YYYY-MM-DD> | Environment: <Windows build> / PowerShell <x> / Node <x>
 - Result: <all done / partially done — list the blocked phase and reason>
 
 ## Environment

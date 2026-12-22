@@ -171,7 +171,7 @@ Full guides: [relay](docs/deployment/cloudflare-relay.md) · [Windows device](do
 
 ## Current version and known limitations
 
-- **Version `1.0.0-preview.1` (Preview).** Offline acceptance, local end-to-end (real local HTTP relay + real
+- **Version `1.0.0-preview.2` (Preview).** Offline acceptance, local end-to-end (real local HTTP relay + real
   device agent + signed receipts) and operator-tool tests pass from a clean copy. The public-network acceptance
   (phases C–F in `AI_DEPLOYMENT.md`) must be run by you on your own accounts; the maintainer's private run is not
   shipped as evidence.

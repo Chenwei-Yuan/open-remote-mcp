@@ -1,19 +1,21 @@
-// Device agent: signed outbound HTTPS polling, lease/receipt handling, bounded backoff.
-// Executes backend_ping and the allow-listed structured file operations (s4_*).
-// No shell, no arbitrary commands, no arbitrary URL input; never logs keys or signatures.
+// S3 设备端通信执行器：仅支持 backend_ping；出站 HTTPS 签名短轮询、回执重试与有界退避。
+// 不提供文件访问、shell、任意命令、任意 URL 参数；不把私钥或签名写入日志。
 import crypto from 'node:crypto'
 import fsp from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Worker as WorkerThread } from 'node:worker_threads'
 import {
   sha256Hex, signEd25519, canonicalRequest, receiptMessage
 } from '../relay/protocol.mjs'
 import { loadIdentity } from './identity.mjs'
 import { S4FileExecutor } from '../file-executor/s4_executor.mjs'
-import { S4_TOOL_OPS, validateS4TaskPayload, validateS4Result } from '../relay/s4_task_schema.mjs'
+import { S4_TOOL_OPS, S4_LIMITS, validateS4TaskPayload, validateS4Result } from '../relay/s4_task_schema.mjs'
 
 const VERSION = 's3-device-v1'
-const MAX_RESPONSE_BYTES = 16384
+// V1.2：放宽到与 S4_LIMITS.maxBodyBytes/maxPayloadBytes 对齐，避免合法的 32KB 任务载荷（如 20 路径批量读取）在设备端读取轮询响应时被误判为 RESPONSE_TOO_LARGE；仍为 64KB 有界。
+const MAX_RESPONSE_BYTES = 65536
 const REQUEST_TIMEOUT_MS = 8000
 const DEFAULT_MAX_RUNTIME_MS = 30 * 60 * 1000
 const DEFAULT_CLEANUP_LEAD_MS = 15000
@@ -164,7 +166,8 @@ export class DeviceAgent {
     absoluteDeadlineMs = null, maxRuntimeMs = DEFAULT_MAX_RUNTIME_MS, cleanupLeadMs = DEFAULT_CLEANUP_LEAD_MS,
     setTimeoutImpl = setTimeout, clearTimeoutImpl = clearTimeout,
     s4Enabled = false, s4ReadRoots = [], s4WriteRoots = [], s4Limits = {}, s4AuditFile = null,
-    s4HistoryDir = null, s4ProtectedDirs = []
+    s4HistoryDir = null, s4ProtectedDirs = [],
+    s4MaxConcurrency = 1, s4WorkerScript = null, s4TaskTimeoutMs = 20000, s3PollWaitMs = 0
   }) {
     if (typeof deviceId !== 'string' || !/^[a-z0-9][a-z0-9-]{2,39}$/.test(deviceId)) throw new Error('BAD_DEVICE_ID')
     if (typeof privateKeyHex !== 'string' || !/^[a-f0-9]+$/.test(privateKeyHex)) throw new Error('BAD_PRIVATE_KEY')
@@ -181,10 +184,43 @@ export class DeviceAgent {
       maxWriteBytes: s4Limits.maxWriteBytes,
       maxSearchResults: s4Limits.maxSearchResults,
       maxScanBytes: s4Limits.maxScanBytes,
+      maxPageBytes: s4Limits.maxPageBytes,
+      maxPagedFileBytes: s4Limits.maxPagedFileBytes,
+      maxBatchContentBytes: s4Limits.maxBatchContentBytes,
+      batchDefaultBytesPerFile: s4Limits.batchDefaultBytesPerFile,
       auditFile: s4AuditFile,
       historyDir: s4HistoryDir || null,
       protectedDirs: Array.isArray(s4ProtectedDirs) ? s4ProtectedDirs : []
     }) : null
+    // V1.1 多会话并发：1..8 个并行执行槽位；每个 S4 任务在独立 worker_thread 中同步执行（不共享 JS 堆栈）。
+    const conc = Number(s4MaxConcurrency)
+    this.s4MaxConcurrency = Number.isSafeInteger(conc) && conc >= 1 && conc <= 8 ? conc : 1
+    this.s4WorkerScript = (typeof s4WorkerScript === 'string' && s4WorkerScript.length > 0 && existsSync(s4WorkerScript)) ? s4WorkerScript : null
+    this.s4TaskTimeoutMs = Number.isSafeInteger(s4TaskTimeoutMs) && s4TaskTimeoutMs >= 1000 ? s4TaskTimeoutMs : 20000
+    // V1.4 低延迟：设备端长轮询等待秒数（0 关闭，保持旧行为；最大 25s，单次请求只计一次免费额度）。
+    const pollWait = Number(s3PollWaitMs)
+    this.s3PollWaitMs = Number.isSafeInteger(pollWait) && pollWait >= 0 && pollWait <= 25000 ? pollWait : 0
+    // V1.4 常驻 worker 池：每个 worker 持有独立执行器与缓存，任务串行复用，避免每页重复启动线程与全文件哈希。
+    this._s4Pool = []
+    this._s4Waiters = []
+    this._s4JobSeq = 0
+    this._s4PoolClosed = false
+    this._s4PoolScript = this.s4WorkerScript
+    this.s4ExecutorConfig = this.s4Enabled ? {
+      readRoots: Array.isArray(s4ReadRoots) ? s4ReadRoots : [],
+      writeRoots: Array.isArray(s4WriteRoots) ? s4WriteRoots : [],
+      maxReadBytes: s4Limits.maxReadBytes,
+      maxWriteBytes: s4Limits.maxWriteBytes,
+      maxSearchResults: s4Limits.maxSearchResults,
+      maxScanBytes: s4Limits.maxScanBytes,
+      maxPageBytes: s4Limits.maxPageBytes,
+      maxPagedFileBytes: s4Limits.maxPagedFileBytes,
+      maxBatchContentBytes: s4Limits.maxBatchContentBytes,
+      batchDefaultBytesPerFile: s4Limits.batchDefaultBytesPerFile,
+      auditFile: s4AuditFile || null,
+      historyDir: s4HistoryDir || null,
+      protectedDirs: Array.isArray(s4ProtectedDirs) ? s4ProtectedDirs : []
+    } : null
     this.relayUrl = validateRelayUrl(relayUrl, { allowInsecureLoopback })
     this.deviceId = deviceId
     this.privateKeyHex = privateKeyHex
@@ -197,6 +233,7 @@ export class DeviceAgent {
     this._setTimeout = setTimeoutImpl
     this._clearTimeout = clearTimeoutImpl
     this.pendingReceipt = null
+    this.pendingReceipts = new Map()
     this.receiptStore = receiptStore
     this._receiptRestored = false
     this.backoff = new Backoff({ random, now: () => this.now(), ...backoff })
@@ -242,6 +279,7 @@ export class DeviceAgent {
       this.log('watchdog.cleanup_start', { reason, deadline_at_ms: this.deadlineAtMs, cleanup_at_ms: this.cleanupAtMs })
       try { this._abortController.abort() } catch {}
     }
+    this.shutdownS4Workers()
     const ok = await this._cleanupOnce(reason)
     this.log('watchdog.cleanup_done', { reason, offline_ok: ok })
     return ok
@@ -313,15 +351,36 @@ export class DeviceAgent {
     return data
   }
 
-  async _setPendingReceipt(receiptBody) {
-    this.pendingReceipt = receiptBody
+  // V1.1：并发任务下可同时存在多条待发送回执（按 task_id 索引）；落盘为单条或数组（兼容 V1.0 单条文件）。
+  async _persistPendingReceipts() {
+    const values = [...this.pendingReceipts.values()]
+    this.pendingReceipt = values.length === 1 ? values[0] : null
     if (!this.receiptStore) return
-    try {
-      if (receiptBody) await this.receiptStore.save(receiptBody)
-      else await this.receiptStore.clear()
-    } catch (e) {
-      this.log('receipt_store.error', { error: e.message })
+    const persist = async () => {
+      try {
+        if (values.length === 0) await this.receiptStore.clear()
+        else if (values.length === 1) await this.receiptStore.save(values[0])
+        else await this.receiptStore.save(values)
+      } catch (e) { this.log('receipt_store.error', { error: e.message }) }
     }
+    this._receiptPersist = (this._receiptPersist || Promise.resolve()).then(persist, persist)
+    await this._receiptPersist
+  }
+
+  async _setPendingReceipt(receiptBody) {
+    this.pendingReceipts.clear()
+    if (receiptBody) this.pendingReceipts.set(receiptBody.task_id, receiptBody)
+    await this._persistPendingReceipts()
+  }
+
+  async _addPendingReceipt(receiptBody) {
+    if (receiptBody && typeof receiptBody.task_id === 'string') this.pendingReceipts.set(receiptBody.task_id, receiptBody)
+    await this._persistPendingReceipts()
+  }
+
+  async _removePendingReceipt(taskId) {
+    if (taskId) this.pendingReceipts.delete(taskId)
+    await this._persistPendingReceipts()
   }
 
   async restorePendingReceipt() {
@@ -330,15 +389,19 @@ export class DeviceAgent {
     try {
       const saved = await this.receiptStore.load()
       if (!saved) return
-      if (!isValidStoredReceipt(saved)) {
+      const list = Array.isArray(saved) ? saved : [saved]
+      let restored = 0
+      for (const r of list) {
+        if (!isValidStoredReceipt(r)) continue
+        if (!this.pendingReceipts.has(r.task_id)) { this.pendingReceipts.set(r.task_id, r); restored += 1 }
+      }
+      if (restored === 0) {
         this.log('receipt_store.corrupt_cleared', {})
         await this.receiptStore.clear()
         return
       }
-      if (!this.pendingReceipt) {
-        this.pendingReceipt = saved
-        this.log('receipt_store.restored', { task_id: saved.task_id })
-      }
+      this.pendingReceipt = this.pendingReceipts.size === 1 ? [...this.pendingReceipts.values()][0] : null
+      this.log('receipt_store.restored', { task_id: list.length === 1 ? list[0].task_id : undefined, count: restored })
     } catch (e) {
       this.log('receipt_store.load_failed', { error: e.message })
     }
@@ -360,14 +423,14 @@ export class DeviceAgent {
     for (let i = 1; i <= attempts; i++) {
       try {
         const r = await this.signedPost('/v1/device/receipt', receiptBody, { timeoutMs: 8000 })
-        await this._setPendingReceipt(null)
+        await this._removePendingReceipt(receiptBody?.task_id)
         this.stats.receipts_ok += 1
         return r
       } catch (e) {
         lastErr = e
         // 4xx（除 429）表示签名/状态冲突，重试无意义；同时清除本地持久回执，避免阻塞后续任务。
         if (e.status && e.status !== 429 && e.status < 500) {
-          await this._setPendingReceipt(null)
+          await this._removePendingReceipt(receiptBody?.task_id)
           this.log('receipt.permanent_reject', { status: e.status, error: e.message })
           throw e
         }
@@ -378,14 +441,211 @@ export class DeviceAgent {
         }
       }
     }
-    await this._setPendingReceipt(receiptBody)
+    await this._addPendingReceipt(receiptBody)
     throw lastErr || new Error('RECEIPT_SEND_FAILED')
   }
 
   async flushPendingReceipt() {
-    if (!this.pendingReceipt) return { flushed: false }
-    const r = await this.sendReceiptWithRetry(this.pendingReceipt, { attempts: 2 })
-    return { flushed: true, response: r }
+    if (this.pendingReceipts.size === 0) {
+      if (!this.pendingReceipt) return { flushed: false }
+      this.pendingReceipts.set(this.pendingReceipt.task_id, this.pendingReceipt)
+    }
+    let flushed = 0; let lastResponse = null
+    for (const body of [...this.pendingReceipts.values()]) {
+      try {
+        lastResponse = await this.sendReceiptWithRetry(body, { attempts: 2 })
+        flushed += 1
+      } catch (e) {
+        this.log('receipt.flush_failed', { task_id: body.task_id, error: e.message })
+      }
+    }
+    return { flushed: flushed > 0, response: lastResponse }
+  }
+
+  // V1.1：S4 任务在独立 worker_thread 中执行（同步执行器不阻塞其它任务的回执/轮询）。
+  // V1.3：写操作（create/update/append）在主线程同步执行，绝不由超时终止打断提交临界区。
+  // V1.4：读/搜索使用最多 N 个常驻 worker（每个执行器保留有界哈希/行索引缓存），任务串行复用；
+  // 超时只终止该只读 worker 并替换，不会影响文件；写入仍绝不自动重试。
+  _spawnS4Worker() {
+    const worker = new WorkerThread(this.s4WorkerScript, { workerData: { executorConfig: this.s4ExecutorConfig }, resourceLimits: { maxOldGenerationSizeMb: 128 } })
+    const entry = { worker, busy: true, job: null, alive: true, removed: false }
+    worker.on('message', m => {
+      if (!entry.alive) return
+      const job = entry.job
+      if (!job || job.settled) {
+        if (m && m.ok === false && m.error?.code === 'EXECUTOR_INIT_FAILED') this._dropS4Worker(entry)
+        return
+      }
+      if (m && m.id !== undefined && m.id !== job.id) return
+      let out
+      if (m && m.ok === true) out = m.out
+      else out = { ok: false, op: job.op, error: (m && m.error) || { code: 'EXECUTOR_ERROR', message: 'worker returned invalid result' } }
+      this._settleS4Job(entry, out)
+    })
+    worker.once('error', () => this._failS4Worker(entry, 'EXECUTOR_WORKER_ERROR'))
+    worker.once('exit', code => {
+      entry.alive = false
+      this._removeS4Entry(entry)
+      if (entry.job && !entry.job.settled) this._failS4Worker(entry, code === 0 ? 'EXECUTOR_EXITED' : 'EXECUTOR_EXITED', true)
+      else this._serveS4Waiter()
+    })
+    try { worker.unref() } catch {}
+    return entry
+  }
+
+  _removeS4Entry(entry) {
+    if (entry.removed) return
+    entry.removed = true
+    const i = this._s4Pool.indexOf(entry)
+    if (i >= 0) this._s4Pool.splice(i, 1)
+  }
+
+  _dropS4Worker(entry) {
+    entry.alive = false
+    this._removeS4Entry(entry)
+    try { entry.worker.terminate().catch(() => {}) } catch {}
+    this._serveS4Waiter()
+  }
+
+  _failS4Worker(entry, code, alreadyRemoved = false) {
+    const job = entry.job
+    entry.alive = false
+    if (job && !job.settled) {
+      job.settled = true
+      if (job.timer) { try { clearTimeout(job.timer) } catch {} }
+      entry.job = null
+      job.resolve({ ok: false, op: job.op, error: { code, message: 'worker thread failed' } })
+    }
+    entry.busy = false
+    if (!alreadyRemoved) {
+      this._removeS4Entry(entry)
+      try { entry.worker.terminate().catch(() => {}) } catch {}
+    }
+    this._serveS4Waiter()
+  }
+
+  _settleS4Job(entry, out) {
+    const job = entry.job
+    if (!job || job.settled) return
+    job.settled = true
+    if (job.timer) { try { clearTimeout(job.timer) } catch {} }
+    entry.job = null
+    entry.busy = false
+    if (entry.alive) this._releaseS4Worker(entry)
+    job.resolve(out)
+  }
+
+  _releaseS4Worker(entry) {
+    if (this._s4PoolClosed || !entry.alive) return
+    entry.busy = false
+    // 放到数组尾部，下一次优先复用最近使用过的 worker（提高分页缓存命中率）。
+    const i = this._s4Pool.indexOf(entry)
+    if (i >= 0) { this._s4Pool.splice(i, 1); this._s4Pool.push(entry) }
+    this._serveS4Waiter()
+  }
+
+  _serveS4Waiter() {
+    if (this._s4PoolClosed) return
+    while (this._s4Waiters.length > 0) {
+      let entry = this._s4Pool.find(e => e.alive && !e.busy)
+      if (!entry && this._s4Pool.length < this.s4MaxConcurrency) {
+        try { entry = this._spawnS4Worker(); this._s4Pool.push(entry) } catch { entry = null }
+      }
+      if (!entry) return
+      const waiter = this._s4Waiters.shift()
+      entry.busy = true
+      waiter(entry)
+    }
+  }
+
+  _resetS4PoolIfScriptChanged() {
+    if (this._s4PoolScript === this.s4WorkerScript) return
+    const old = [...this._s4Pool]
+    for (const e of old) {
+      e.alive = false
+      this._removeS4Entry(e)
+      try { e.worker.terminate().catch(() => {}) } catch {}
+    }
+    this._s4Pool = []
+    this._s4PoolClosed = false
+    this._s4PoolScript = this.s4WorkerScript
+  }
+
+  _acquireS4Worker() {
+    this._resetS4PoolIfScriptChanged()
+    return new Promise((resolve, reject) => {
+      if (this._s4PoolClosed) return reject(new Error('S4_POOL_CLOSED'))
+      const idle = this._s4Pool.find(e => e.alive && !e.busy)
+      if (idle) {
+        idle.busy = true
+        const i = this._s4Pool.indexOf(idle)
+        if (i >= 0) { this._s4Pool.splice(i, 1); this._s4Pool.push(idle) }
+        return resolve(idle)
+      }
+      if (this._s4Pool.length < this.s4MaxConcurrency) {
+        try {
+          const entry = this._spawnS4Worker()
+          this._s4Pool.push(entry)
+          return resolve(entry)
+        } catch (e) {
+          return reject(e)
+        }
+      }
+      this._s4Waiters.push(resolve)
+    })
+  }
+
+  async _runS4WorkerJob(op, args) {
+    let entry
+    try { entry = await this._acquireS4Worker() } catch { return this.s4Executor.execute(op, args) }
+    return await new Promise(resolve => {
+      const job = { id: ++this._s4JobSeq, op, settled: false, resolve, timer: null }
+      entry.job = job
+      entry.busy = true
+      job.timer = setTimeout(() => {
+        if (job.settled) return
+        job.settled = true
+        entry.job = null
+        entry.busy = false
+        this._dropS4Worker(entry)
+        resolve({ ok: false, op, error: { code: 'EXECUTOR_TIMEOUT', message: 'task execution timed out' } })
+      }, this.s4TaskTimeoutMs)
+      try {
+        entry.worker.postMessage({ id: job.id, op, args })
+      } catch {
+        if (!job.settled) {
+          job.settled = true
+          if (job.timer) { try { clearTimeout(job.timer) } catch {} }
+          entry.job = null
+          entry.busy = false
+          this._dropS4Worker(entry)
+          resolve({ ok: false, op, error: { code: 'EXECUTOR_POST_FAILED', message: 'worker postMessage failed' } })
+        }
+      }
+    })
+  }
+
+  shutdownS4Workers() {
+    this._s4PoolClosed = true
+    for (const e of [...this._s4Pool]) {
+      e.alive = false
+      if (e.job && !e.job.settled) {
+        e.job.settled = true
+        if (e.job.timer) { try { clearTimeout(e.job.timer) } catch {} }
+        e.job.resolve({ ok: false, op: e.job.op, error: { code: 'EXECUTOR_SHUTDOWN', message: 'agent shutting down' } })
+      }
+      try { e.worker.terminate().catch(() => {}) } catch {}
+    }
+    this._s4Pool = []
+    this._s4Waiters = []
+  }
+
+  async _executeS4(op, args) {
+    if (!this.s4Executor) throw new Error('S4_NOT_ENABLED')
+    // 写入绝不由 worker 超时或异常终止打断：固定在主线程同步完成。
+    if (op === 'create' || op === 'update' || op === 'append') return this.s4Executor.execute(op, args)
+    if (!this.s4WorkerScript || this.s4MaxConcurrency <= 1) return this.s4Executor.execute(op, args)
+    return await this._runS4WorkerJob(op, args)
   }
 
   async pollOnce() {
@@ -396,11 +656,13 @@ export class DeviceAgent {
     this.stats.polls += 1
     await this.restorePendingReceipt()
     await this.flushPendingReceipt()
-    const poll = await this.signedPost('/v1/device/poll', { device_id: this.deviceId })
+    const pollBody = { device_id: this.deviceId }
+    if (this.s3PollWaitMs > 0) pollBody.wait_ms = this.s3PollWaitMs
+    const poll = await this.signedPost('/v1/device/poll', pollBody, { timeoutMs: this.s3PollWaitMs > 0 ? this.s3PollWaitMs + 8000 : REQUEST_TIMEOUT_MS })
     this.backoff.reset()
     if (!poll.task) {
-      this.log('poll.idle', { in_flight: !!poll.in_flight, poll_after_ms: poll.poll_after_ms })
-      return { idle: true, in_flight: !!poll.in_flight, pollAfterMs: poll.poll_after_ms || 15000 }
+      this.log('poll.idle', { in_flight: !!poll.in_flight, poll_after_ms: poll.poll_after_ms, long_poll_ms: poll.long_poll_ms || 0 })
+      return { idle: true, in_flight: !!poll.in_flight, pollAfterMs: poll.poll_after_ms || 15000, longPollMs: Number(poll.long_poll_ms) || 0 }
     }
     const task = poll.task
     // 本地任务结构校验：只有合法 backend_ping 任务才允许 enter start/receipt 流程；
@@ -450,10 +712,158 @@ export class DeviceAgent {
     try {
       const res = await this.sendReceiptWithRetry(receipt)
       this.log('task.receipt_accepted', { task_id: task.task_id, state: res.state, duplicate: !!res.duplicate, reconciled: !!res.reconciled })
-      return { idle: false, executed: true, state: res.state, taskId: task.task_id, pollAfterMs: poll.poll_after_ms || 15000 }
+      return { idle: false, executed: true, state: res.state, taskId: task.task_id, pollAfterMs: poll.poll_after_ms || 15000, longPollMs: Number(poll.long_poll_ms) || 0 }
     } catch (e) {
       this.log('task.receipt_pending', { task_id: task.task_id, error: e.message })
-      return { idle: false, executed: true, state: 'receipt_pending', taskId: task.task_id, error: e.message, pollAfterMs: poll.poll_after_ms || 15000 }
+      return { idle: false, executed: true, state: 'receipt_pending', taskId: task.task_id, error: e.message, pollAfterMs: poll.poll_after_ms || 15000, longPollMs: Number(poll.long_poll_ms) || 0 }
+    }
+  }
+
+  // V1.1：并发执行单个任务（独立开始/执行/回执，互不共享状态）。
+  async _runTaskConcurrent(task) {
+    let receipt
+    try {
+      await this.signedPost('/v1/device/start', { task_id: task.task_id, lease_id: task.lease_id })
+    } catch (e) {
+      // 未成功进入 running：不执行任务，等待租约过期转 unknown 或服务端状态裁决。
+      this.log('task.start_rejected', { task_id: task.task_id, error: e.message })
+      return { state: 'start_rejected', taskId: task.task_id, error: e.message }
+    }
+    try {
+      if (task.tool === 'backend_ping') {
+        receipt = await this.buildReceipt(task, 'success', executeBackendPing(task, { now: this.now }))
+      } else {
+        const pv = validateS4TaskPayload(task.tool, task.payload)
+        if (!pv.ok) throw new Error(pv.error)
+        const out = await this._executeS4(pv.normalized.op, pv.normalized.args)
+        if (!out.ok) {
+          const code = ('S4_' + String(out.error?.code || 'REJECTED')).replace(/[^A-Z0-9_]/g, '_').slice(0, 64)
+          receipt = await this.buildReceipt(task, 'failed', null, code)
+        } else {
+          const result = { task_id: task.task_id, tool: task.tool, output: out }
+          const rv = validateS4Result(task.tool, result, task.task_id)
+          if (!rv.ok) throw new Error(rv.error)
+          receipt = await this.buildReceipt(task, 'success', result)
+        }
+      }
+    } catch (e) {
+      const fallback = task.tool === 'backend_ping' ? 'BACKEND_PING_FAILED' : 'S4_EXECUTION_FAILED'
+      receipt = await this.buildReceipt(task, 'failed', null, fallback)
+    }
+    try {
+      const res = await this.sendReceiptWithRetry(receipt)
+      this.log('task.receipt_accepted', { task_id: task.task_id, state: res.state, duplicate: !!res.duplicate, reconciled: !!res.reconciled })
+      return { state: res.state, taskId: task.task_id }
+    } catch (e) {
+      this.log('task.receipt_pending', { task_id: task.task_id, error: e.message })
+      return { state: 'receipt_pending', taskId: task.task_id, error: e.message }
+    }
+  }
+
+  // V1.1 多会话并发主循环：
+  // - 每次轮询上报自身槽位数 concurrency；服务端按剩余槽位一次下发多个独立任务。
+  // - 槽位已满时不向服务端发轮询，仅等待任一任务结束释放槽位（不增加请求频率/免费额度消耗）。
+  // - 空闲时仍按服务端 poll_after_ms（默认 30s）退避，与 V1.0 请求量一致。
+  async runLoopConcurrent({ signal, maxCycles = Infinity } = {}) {
+    const N = this.s4MaxConcurrency
+    let cycles = 0
+    let timer = null
+    const active = new Map()
+    const armWatchdog = () => {
+      if (timer) return
+      const wait = Math.min(this.timeUntilCleanupMs(), 0x7fffffff)
+      timer = this._setTimeout(() => {
+        timer = null
+        this.cleanupOnDeadline('WINDOW_DEADLINE').catch(() => {})
+      }, wait)
+    }
+    const launch = task => {
+      const p = this._runTaskConcurrent(task).catch(e => ({ state: 'error', taskId: task.task_id, error: e.message })).finally(() => { active.delete(task.task_id) })
+      active.set(task.task_id, p)
+    }
+    try {
+      while (cycles < maxCycles && !signal?.aborted) {
+        if (this.deadlineReached()) {
+          await this.cleanupOnDeadline('WINDOW_DEADLINE')
+          return { stopped: true, reason: 'WINDOW_DEADLINE', cycles, cleaned_up: true, stats: this.stats }
+        }
+        armWatchdog()
+        cycles += 1
+        try {
+          if (active.size < N) {
+            await this.restorePendingReceipt()
+            await this.flushPendingReceipt()
+            this.stats.polls += 1
+            const pollBody = { device_id: this.deviceId, concurrency: N }
+            if (this.s3PollWaitMs > 0) pollBody.wait_ms = this.s3PollWaitMs
+            const poll = await this.signedPost('/v1/device/poll', pollBody, { timeoutMs: this.s3PollWaitMs > 0 ? this.s3PollWaitMs + 8000 : REQUEST_TIMEOUT_MS })
+            this.backoff.reset()
+            const longPollActive = Number(poll.long_poll_ms) > 0
+            const batch = Array.isArray(poll.tasks) ? poll.tasks : (poll.task ? [poll.task] : [])
+            let accepted = 0
+            for (const task of batch) {
+              if (active.size >= N) break
+              const rejected = validatePolledTask(task, this.deviceId, this.now(), { s4Enabled: this.s4Enabled })
+              if (rejected) {
+                this.stats.rejected_tasks += 1
+                this.log('task.rejected_local', { task_id: typeof task?.task_id === 'string' ? task.task_id : null, reason: rejected })
+                continue
+              }
+              if (this.deadlineReached()) {
+                this.log('task.abandoned_at_deadline', { task_id: task.task_id })
+                continue
+              }
+              this.stats.tasks += 1
+              this.log('task.received', { task_id: task.task_id, tool: task.tool, lease_expires_at: task.lease_expires_at, concurrency: N })
+              launch(task)
+              accepted += 1
+            }
+            if (batch.length === 0) {
+              this.log('poll.idle', { in_flight: !!poll.in_flight, active: active.size, queued: Number.isSafeInteger(poll.queued_tasks) ? poll.queued_tasks : null, poll_after_ms: poll.poll_after_ms, long_poll_ms: poll.long_poll_ms || 0 })
+            }
+            let base
+            if (longPollActive) {
+              // 服务端支持长轮询：空返回后立即重新进入下一次长轮询（单次请求已占用等待窗口，不增加请求数）。
+              base = active.size >= N ? 100 : 80
+            } else if (active.size >= N) base = 1000
+            else if (accepted > 0) base = 800
+            else if (poll.in_flight === true) base = Math.max(1000, Math.min(5000, poll.poll_after_ms || 1500))
+            else base = Math.max(5000, Math.min(120000, poll.poll_after_ms || 15000))
+            const jittered = Math.round(base * (0.9 + 0.2 * this.random()))
+            const wait = Math.min(jittered, this.timeUntilCleanupMs())
+            if (wait > 0) await this.sleep(wait)
+          } else {
+            // 槽位已满：不访问服务端，等任一任务完成或最多 1s 后再检查。
+            await Promise.race([...active.values(), this.sleep(1000)])
+          }
+        } catch (e) {
+          if (this.deadlineReached() || e.code === 'CLIENT_DEADLINE') {
+            await this.cleanupOnDeadline('WINDOW_DEADLINE')
+            return { stopped: true, reason: 'WINDOW_DEADLINE', cycles, cleaned_up: true, stats: this.stats }
+          }
+          this.stats.network_errors += 1
+          const b = this.backoff.nextDelay()
+          if (b.exhausted) {
+            // 先等待已在执行任务发送回执（有界 10s），再由 runner 重启恢复连接。
+            if (active.size > 0) await Promise.race([Promise.allSettled([...active.values()]), this.sleep(10000)])
+            this.stats.safe_stops += 1
+            this.log('safe_stop', { reason: b.reason, attempts: this.backoff.attempt })
+            await this._cleanupOnce('SAFE_STOP')
+            return { stopped: true, reason: b.reason, cycles, cleaned_up: true, stats: this.stats }
+          }
+          this.log('poll.retry', { attempt: b.attempt, delay_ms: b.delay_ms, error: e.message, status: e.status || null })
+          const wait = Math.min(b.delay_ms, this.timeUntilCleanupMs())
+          if (wait > 0) await this.sleep(wait)
+        }
+      }
+      if (active.size > 0) await Promise.race([Promise.allSettled([...active.values()]), this.sleep(10000)])
+      if (this.deadlineHit || this.deadlineReached()) {
+        if (!this.cleanedUp) await this.cleanupOnDeadline('WINDOW_DEADLINE')
+        return { stopped: true, reason: 'WINDOW_DEADLINE', cycles, cleaned_up: true, stats: this.stats }
+      }
+      return { stopped: !!signal?.aborted, cycles, stats: this.stats }
+    } finally {
+      if (timer) { try { this._clearTimeout(timer) } catch {} }
     }
   }
 
@@ -469,6 +879,7 @@ export class DeviceAgent {
   }
 
   async runLoop({ signal, maxCycles = Infinity } = {}) {
+    if (this.s4MaxConcurrency > 1) return this.runLoopConcurrent({ signal, maxCycles })
     let cycles = 0
     let timer = null
     const armWatchdog = () => {
@@ -493,9 +904,11 @@ export class DeviceAgent {
             await this.cleanupOnDeadline('WINDOW_DEADLINE')
             return { stopped: true, reason: 'WINDOW_DEADLINE', cycles, cleaned_up: true, stats: this.stats }
           }
-          // V1.0：刚执行完一个任务时立即快速再轮询（~1.2s），使排队任务快速排空；空闲时仍按服务端 poll_after_ms（默认 30s）退避。
+          // V1.0：刚执行完一个任务时立即快速再轮询（~1.2s），使排队任务快速排空；
+          // V1.4：服务端支持长轮询时空返回后立即重新进入长轮询（单次请求等待窗口，不增加空闲请求数）。
           const busy = r?.executed === true
-          const base = busy ? 1200 : Math.max(5000, Math.min(120000, r.pollAfterMs || 15000))
+          const longPollActive = Number(r?.longPollMs) > 0
+          const base = longPollActive ? 80 : (busy ? 1200 : Math.max(5000, Math.min(120000, r.pollAfterMs || 15000)))
           // 正常轮询加 ±10% 抖动，避免多设备同步尖峰；预算紧张时服务端已提高基准间隔。
           const jittered = Math.round(base * (0.9 + 0.2 * this.random()))
           // 等待时间不得超过客户端清理截止，防止在截止后仍在 sleep。
@@ -569,18 +982,31 @@ async function main() {
   const s4ReadRoots = splitRoots(process.env.S4_READ_ROOTS)
   const s4WriteRoots = splitRoots(process.env.S4_WRITE_ROOTS)
   const s4Limits = {
-    maxReadBytes: Number(process.env.S4_MAX_READ_BYTES || 16384),
-    maxWriteBytes: Number(process.env.S4_MAX_WRITE_BYTES || 16384),
+    maxReadBytes: Number(process.env.S4_MAX_READ_BYTES || S4_LIMITS.maxReadBytes),
+    maxWriteBytes: Number(process.env.S4_MAX_WRITE_BYTES || S4_LIMITS.maxTextBytes),
     maxSearchResults: Number(process.env.S4_MAX_SEARCH_RESULTS || 50),
-    maxScanBytes: Number(process.env.S4_MAX_SCAN_BYTES || 1048576)
+    maxScanBytes: Number(process.env.S4_MAX_SCAN_BYTES || 1048576),
+    maxPageBytes: Number(process.env.S4_MAX_PAGE_BYTES || S4_LIMITS.maxPageBytes),
+    maxPagedFileBytes: Number(process.env.S4_MAX_PAGED_FILE_BYTES || S4_LIMITS.maxPagedFileBytes),
+    maxBatchContentBytes: Number(process.env.S4_MAX_BATCH_CONTENT_BYTES || S4_LIMITS.maxBatchContentBytes),
+    batchDefaultBytesPerFile: Number(process.env.S4_BATCH_DEFAULT_BYTES_PER_FILE || S4_LIMITS.batchDefaultBytesPerFile)
   }
   const s4AuditFile = process.env.S4_AUDIT_FILE || null
   const s4HistoryDir = process.env.S4_HISTORY_DIR || null
   const s4ProtectedDirs = splitRoots(process.env.S4_PROTECTED_DIRS)
+  // V1.1：并发槽位（1..8；默认 1 保持 V1.0 串行行为）；S4 任务在独立 worker_thread 中执行。
+  const s4MaxConcurrency = Number(process.env.S4_MAX_CONCURRENCY || 1)
+  const s4WorkerScript = process.env.S4_EXECUTOR_WORKER || null
+  const s4TaskTimeoutMs = Number(process.env.S4_TASK_TIMEOUT_MS || 20000)
+  // V1.4 长轮询：默认 25s（与 Relay MAX_DEVICE_WAIT_MS 一致，空闲约 3456 次/日，给设备 5000/日留出任务余量）；
+  // 旧 Relay 不识别 wait_ms 时会立刻返回且不回传 long_poll_ms，设备端自动退回原 30s 退避，不会高频空转。
+  const rawPollWait = process.env.S3_POLL_WAIT_MS
+  const s3PollWaitMs = rawPollWait === undefined || rawPollWait === '' ? 25000 : Number(rawPollWait)
   const agent = new DeviceAgent({
     relayUrl, deviceId, privateKeyHex, keyVersion, allowInsecureLoopback: allowLoopback,
     absoluteDeadlineMs, maxRuntimeMs, cleanupLeadMs, receiptStore,
     s4Enabled, s4ReadRoots, s4WriteRoots, s4Limits, s4AuditFile, s4HistoryDir, s4ProtectedDirs,
+    s4MaxConcurrency, s4WorkerScript, s4TaskTimeoutMs, s3PollWaitMs,
     logger: line => console.log(line)
   })
   if (once) {
@@ -600,6 +1026,7 @@ async function main() {
   const stop = async sig => {
     if (ac.signal.aborted) return
     ac.abort()
+    agent.shutdownS4Workers()
     await agent.markOffline('SIG_' + sig).catch(() => {})
     process.exit(0)
   }
